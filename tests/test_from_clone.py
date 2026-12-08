@@ -63,8 +63,9 @@ def main() -> int:
     with module.Session(kernel, weights=weights, manifest=manifest) as s:
         got = s.generate(prompt, max_tokens=args.tokens)
     ok = got == want
-    print(f"   plan   {kernel.variant.metadata['mskl']['kernel_abi']} abi, "
-          f"spec {kernel.variant.metadata['mskl']['targets'][kernel.target]['skel']}")
+    meta = kernel.variant.metadata["mskl"]
+    print(f"   plan   abi {meta['kernel_abi']}, spec {plan.spec_hash:08x}, "
+          f"image {kernel.skel.name}")
     print(f"   tokens {got}")
     print(f"   want   {want}")
     print(f"   {'MATCH' if ok else 'MISMATCH'}  ({sum(a == b for a, b in zip(got, want))}/{len(want)})")
