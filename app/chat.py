@@ -50,7 +50,14 @@ class ChatConfig:
 
 
 class Tokenizer:
-    """A minimal wrapper over `tokenizers`, so the app does not depend on transformers."""
+    """A minimal wrapper over `tokenizers`, so the app does not depend on transformers.
+
+    ``decode(ids)`` joins a whole sequence; ``incremental()`` decodes one id at a
+    time for streaming. Byte-level BPE tokenizers encode a leading space *into*
+    the first token, so a naive per-id decode prints ``\\n4`` for every number;
+    decoding the accumulated prefix and emitting only the new suffix handles that
+    without a static special-case table.
+    """
 
     def __init__(self, path: str | Path):
         from tokenizers import Tokenizer as _T  # noqa: PLC0415
@@ -65,6 +72,25 @@ class Tokenizer:
 
     def decode(self, ids) -> str:
         return self._t.decode(list(ids), skip_special_tokens=False)
+
+    def incremental(self):
+        return _Incremental(self)
+
+
+class _Incremental:
+    """Emit only the text a new token adds, by diffing decoded prefixes."""
+
+    def __init__(self, tokenizer: Tokenizer):
+        self._t = tokenizer
+        self._ids: list[int] = []
+        self._text = ""
+
+    def push(self, token: int) -> str:
+        self._ids.append(int(token))
+        text = self._t.decode(self._ids)
+        piece = text[len(self._text):]
+        self._text = text
+        return piece
 
 
 class Chat:
@@ -93,18 +119,21 @@ class Chat:
         t0 = time.perf_counter()
         first = None
         nxt = self.session.prefill(ids).token
+        inc = self.tok.incremental() if self.tok else None
+        if inc is not None:
+            inc.push(next(iter(ids)))  # seed the decode prefix with the prompt start
         for _ in range(self.cfg.max_tokens):
-            piece = self.tok.decode([nxt]) if self.tok else str(nxt)
+            piece = inc.push(nxt) if inc is not None else str(nxt)
             if piece.strip() in self.cfg.stop or piece in self.cfg.stop:
                 break
             if first is None:
                 first = time.perf_counter() - t0
             out.append(nxt)
-            if self.cfg.stream and self.tok:
+            if self.cfg.stream:
                 sys.stdout.write(piece)
                 sys.stdout.flush()
             nxt = self.session.decode(nxt).token
-        if self.cfg.stream and self.tok:
+        if self.cfg.stream:
             sys.stdout.write("\n")
         _ = first
         return self.tok.decode(out) if self.tok else "".join(map(str, out))

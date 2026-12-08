@@ -84,9 +84,19 @@ build/sdk/
   mskl_gen/
     model_gen.json       the plan the skel was compiled against
     model_gen.h          same, for a C consumer
-    BUILD.json           sources, toolchain, tuning, hashes
+  BUILD.json             sources, toolchain, tuning, hashes
   CARD.md                generated kernel card
 ```
+
+The image filename is not cosmetic: the FastRPC interface name is the skel's
+basename (`libmskl_skel.so` → `mskl`), and on Windows the catalog covers that
+exact name. `builds/build.py --iface mskl` builds the runtime under that
+interface (`-DHEXMO_IFACE=mskl`), so a Hub variant can coexist with a `hexmo`
+skel loaded in the same DSP process. A variant staged from an earlier build
+ships *that* build's name and catalog instead — renaming a signed pair without
+re-signing is `AEE_EUNABLETOLOAD` at open time — and `mskl_hub` derives the
+interface from whatever the image is called. `metadata.mskl.targets.<arch>.skel`
+records it, so the name is data, not a convention.
 
 A second architecture is a second artifact, not a second variant: it is listed
 in `mskl.targets` and shipped as another `.so` in the same directory, because the

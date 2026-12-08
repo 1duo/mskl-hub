@@ -1,59 +1,120 @@
-# The MSKL kernel repository
+# mskl-hub
 
-This repository is the **source** of the `yuduow/mskl-hub` Hub kernel. It follows
-the Hub's kernel-repository contract (a `build/` tree of variants, each with
-`__init__.py`, `metadata.json`, and a content digest) with one substantive
-difference: the payload is a **Hexagon DSP** object, not a host CPU/GPU Torch
-extension. [docs/DESIGN.md](docs/DESIGN.md) argues that mapping in detail; the
-short version is:
+**MSKL, packaged the way Hugging Face Kernels packages kernels.**
 
-| Hub concept | MSKL |
+MSKL (the *Mojo Snapdragon Kernel Library*) is the fused Hexagon/HVX/HMX kernel
+library behind hexmo, maxmo and qnnmo: one kernel that executes a whole decoder
+token on a Qualcomm DSP. It has only ever been distributed as a git submodule
+that each consumer cross-compiles on a Linux build host and ships inside its own
+application.
+
+This repository keeps the kernels and replaces the *distribution* with the Hub's
+kernel contract, then adds an application layer that imports and composes it:
+
+```
+                 before                                   after
+  consumer ── git submodule ──> mskl sources     consumer ── get_kernel() ──> build/sdk-v73/
+           ── generate gen/<model>                          ── ModelPlan (shipped with the build)
+           ── cross-compile on a build host                 ── Session: map, upload, decode
+           ── sign + deploy .so                             (the artifact is the library)
+```
+
+```python
+from kernels import get_kernel
+
+mskl = get_kernel("yuduow/mskl-hub", version=1)     # the kernel, as an import
+with mskl.Session(mskl.get_mskl(local="build/sdk-v73"),
+                  weights="weights.hexmo.bin", manifest="manifest.json") as s:
+    print(s.generate([760, 6511, 314, 9338, 369], max_tokens=32))
+```
+
+## What is in this repository
+
+| Path | What it is |
 |---|---|
-| framework | none — `sdk` (no Torch ABI exists for a DSP skel) |
-| backend | `cdsp` |
-| arch | Hexagon `v73` / `v81` / `v85`, in `metadata.backend.archs` |
-| os | host-agnostic; the FastRPC daemon loads the image, not the host CPU |
-| payload | `libmskl_skel.so` (+ `libmskl.cat` on Windows) |
+| `build.toml` | the kernel manifest: name, version, backend, Hexagon targets |
+| `mskl/` | the MSKL kernel sources, vendored at a pinned commit with a tree hash |
+| `device/` | the C runtime that implements `mskl_port.h` and the OpenFastRPC IDL |
+| `mskl_hub/` | the Python package shipped inside every build variant |
+| `builds/` | the build driver: sources → `build/<variant>/`, plus packaging |
+| `app/` | the application layer that imports and composes the kernel |
+| `scripts/` | staging helpers for a variant built elsewhere |
+| `tools/` | `vendor_mskl`, `check_mskl`, `publish` |
+| `docs/` | the design: variant layout, rebuild rules, measurements |
+| `tests/` | contract tests (no device) and device tests (`-m device`) |
 
-## Layout
+## Why `sdk-v73` and not `torch…-cuda…`
 
-```
-mskl-hub/
-├── README.md                  this file
-├── build.toml                 what to build, for which targets
-├── mskl/                      kernel sources (git submodule -> the MSKL tree)
-├── device/                    the C runtime that implements mskl_port.h + the IDL
-├── skel/                      generated per-(model, device) facts (gen/<model>)
-├── mskl_hub/                  the Python package shipped in every variant
-├── builds/
-│   ├── build.py               source -> build/sdk-<arch>/
-│   ├── package.py             digest + metadata + compat dir -> publishable tree
-│   └── sign.py                Windows catalog (Inf2Cat + Authenticode)
-├── tools/
-│   └── mskl_hub_cli.py        `info`, `run`, `bench`, `verify`, `publish`
-├── docs/                      DESIGN, REBUILD, PERFORMANCE, HUB_LAYOUT
-└── tests/                     unit + on-device tests, loaded via get_kernel
-```
+The Hub's variant grammar is `<framework><version>-<backend>-<arch>-<os>`, and
+the `kernels` loader only matches variants against the *host* CPU/OS and a
+Torch/CUDA/ROCm/XPU/Metal backend. A Hexagon DSP kernel is none of those: it is
+host-CPU agnostic (an x86_64 Linux build host and an aarch64 Windows laptop drive
+the same image), it has no Torch ABI, and its real compatibility axis is the
+Hexagon ISA. The repository therefore publishes the framework-agnostic `sdk`
+variant — accepted by the loader everywhere — and puts the Hexagon target in
+`metadata.mskl`, where a consumer can read it before downloading 600 MiB.
+[docs/HUB_LAYOUT.md](docs/HUB_LAYOUT.md) has the detail, including why
+`backend.type` is `cpu`.
 
 ## Quick start (device)
 
 ```powershell
-# 1. install into the local Hub cache (no network): a repo directory is enough
-python -m mskl_hub.cli verify  build/sdk-v73
-python -m mskl_hub.cli run     build/sdk-v73 --weights <weights.hexmo.bin> --manifest <manifest.json> `
-                              --prompt 760,6511,314,9338,369 --max-tokens 16
-# 2. or from the Hub, exactly as an application would
-python -m mskl_hub.cli run     --hub --weights ... --manifest ...
+# 1. what is this variant, and is it intact
+python -m mskl_hub.cli info   build/sdk-v73
+python -m mskl_hub.cli verify build/sdk-v73
+
+# 2. run it (32 tokens, against the frozen reference)
+python -m mskl_hub.cli run  build/sdk-v73 --weights <arena> --manifest <manifest> `
+                            --prompt 760,6511,314,9338,369 --max-tokens 32 `
+                            --expect 11751,13,198,760,6511,314,9338,369
+
+# 3. measure it
+python -m mskl_hub.cli bench build/sdk-v73 --weights <arena> --manifest <manifest> --tokens 64
+
+# 4. text in, text out
+python -m app.chat "The capital of France is" --kernel build/sdk-v73 `
+       --weights <arena> --manifest <manifest> --tokenizer <tokenizer.json>
 ```
+
+`examples/e2e.sh` runs all of the above in order.
 
 ## Publishing
 
 ```powershell
-python builds/build.py   --target v73 --model qwen3_5_0_8b     # cross-compile on the build host
-python builds/package.py --variant build/sdk-v73 --name mskl-hub --version 1
-python tools/publish.py  --repo yuduow/mskl-hub --variant build/sdk-v73 --version 1
+python builds/build.py    --model qwen3_5_0_8b --target v73 --out build/sdk-v73   # on the build host
+python builds/package.py  --variant build/sdk-v73 --name mskl-hub --version 1
+python tools/publish.py   --repo yuduow/mskl-hub --variant build/sdk-v73 --version 1
 ```
 
-`publish` refuses an unpinned toolchain, a dirty kernel tree, a missing signed
-catalog on Windows, or a variant whose `metadata.json` digest does not cover
-every shipped file.
+`package` produces the Hub layout: `build/sdk-v73/{__init__.py, mskl_hub/,
+metadata.json, CARD.md, libmskl_skel.so, mskl_gen/}`, with a sha256 digest over
+every shipped file. `publish` refuses an unpinned toolchain, a missing signed
+catalog, or a digest that does not match.
+
+## Status
+
+Prototype, validated on a Snapdragon X Elite (X1E78100, Hexagon v73) with
+Qwen3.5-0.8B Q4_0 at parity with the submodule build:
+
+```
+get_kernel -> _mskl_hub  (1.0.0)
+greedy      -> MATCH (32/32)
+decode      -> 16.86 ms/token, 59.3 tok/s     (submodule: 16.68 ms/token, 59.9 tok/s)
+```
+
+See [docs/VALIDATION.md](docs/VALIDATION.md) for the evidence and
+[docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method.
+
+## Known limits
+
+* **The Mojo cross-compile needs a Linux build host.** `builds/build.py` drives
+  it; this machine has the Hexagon SDK but not the Modular Bazel toolchain, so
+  the shipped variant was staged from an image built on that host. The C half of
+  the build *was* validated locally ([docs/VALIDATION.md](docs/VALIDATION.md) §5).
+* **The repository lives under `1duo`, not `yuduow`.** The objective named the
+  `yuduow` namespace; that GitHub account is not the one available here, so the
+  repo is `github.com/1duo/mskl-hub`. Nothing in the code depends on the
+  namespace: `get_mskl(repo_id=...)` and `publish.py --repo ...` take it as a
+  parameter.
+* **Uploading to the HF Hub is untested** because this environment has no HF
+  token. `tools/publish.py --dry-run` validates everything up to the HTTP call.

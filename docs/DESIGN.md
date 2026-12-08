@@ -45,14 +45,21 @@ by driving `kernels._internals.variants.resolve_variant` on this machine
 (`platform.machine() == "AMD64"`, `platform.system() == "Windows"`):
 `SdkVariant` is `VariantAccepted`, an `ArchVariant` for `x86_64-windows` is not.
 
-### Why `sdk-cdsp` beside `sdk`
+### What the loader will *not* accept
 
-`get_kernel()` with no `backend=` must never silently hand back a device binary
-for the wrong accelerator. The universal `sdk` variant is a *shim*: it has the
-same public API, and every entry point raises a typed error that names the
-correct call. The real payload lives in `sdk-cdsp`, which the loader resolves
-when the caller says `backend="cdsp"` — the same explicit opt-in HF requires for
-CUDA-only kernels on a CUDA machine.
+Measured against `kernels` 0.19.1, on this machine:
+
+| Variant name | Result |
+|---|---|
+| `sdk` | parses; `VariantAccepted` on any host |
+| `sdk-cdsp` | parses, but rejected unless the caller passes `backend="cdsp"`, which a CPU host cannot |
+| `sdk-cdsp-cpython-3.12-abi3-aarch64-windows` | `ValueError: Unknown backend variant parts` — logged and skipped |
+| `torch211-cpu-aarch64-windows` | parses, then `CPU (aarch64) does not match system CPU (x86_64)` |
+
+Hence a single `build/sdk/` directory, with the Hexagon target in metadata. This
+is not a workaround dress-up: the Hub's own contract says a *variant* is the
+thing the loader can select on the host, and everything else about compatibility
+belongs in `metadata.json`.
 
 ## 3. What stays outside the Hub
 
@@ -69,26 +76,33 @@ CUDA-only kernels on a CUDA machine.
   the *result*. `builds/build.py` is the driver and is reproducible from the
   pinned submodule + `BUILD.json`.
 
-## 4. The composition layer
+## 4. The application layer
 
-`mskl_hub` is deliberately small and has no third-party dependencies beyond
-`kernels`/`huggingface_hub`:
+`mskl_hub` is deliberately small and needs only NumPy at runtime (the `kernels`
+package is needed only for the Hub path):
 
 ```
 mskl_hub/
-  __init__.py        public API: get_mskl, plan, Session, __version__
-  _kernel.py         resolves the variant the loader handed us; verifies arch
-  model.py           ModelPlan: shapes/schedule/formats/state, arena layout
-  weights.py         manifest → arena image (mmap + hash check)
-  runtime/           FastRPC transport (ctypes), skel preflight + signing check
-  device.py          arch/VTCM/HVX discovery through the driver
-  generate.py        tokenizer-free greedy loop + detokenize hook
-  cli.py             `python -m mskl_hub run …` / `info` / `bench`
+  __init__.py        public API: get_mskl, ModelPlan, Session, load_plan
+  kernel.py          resolve a variant, verify its target, import it
+  model.py           ModelPlan: shapes/schedule/formats/state, arena layout codec
+  session.py         open a session, upload, decode, generate
+  runtime.py         FastRPC transport (ctypes), deployment preflight
+  cli.py             `info`, `verify`, `plan`, `run`, `bench`, `compose`
 ```
 
-Everything above `runtime/` is transport-agnostic: the same `Session` drives a
-USB-connected `iq9075` over `libcdsprpc.so` and an X Elite over
-`libcdsprpc.dll`.
+Everything above `runtime.py` is transport agnostic: the same `Session` drives an
+`iq9075` over `libcdsprpc.so` and an X Elite over `libcdsprpc.dll`.
+
+Two applications compose it, and they are the point of the exercise:
+
+| App | What it demonstrates |
+|---|---|
+| `app/chat.py` | the minimum viable consumer: prompt → tokenizer → `Session.generate` → stream |
+| `app/serve.py` | one kernel artifact serving several plans, with per-model accounting |
+
+Neither knows about HVX, arenas, spec hashes or FastRPC URIs. That is the test of
+whether the packaging boundary is in the right place.
 
 ## 5. Versioning
 
