@@ -8,7 +8,7 @@ prompt `760,6511,314,9338,369`, greedy, 32 tokens.
 | Path | prefill | decode | tokens/s |
 |---|---:|---:|---:|
 | MSKL submodule (`hexmo/scripts/run_model.py`) | 13.8 ms/tok | 16.68 ms/tok | 59.9 |
-| `get_kernel` → `mskl_hub.Session` (this repo) | 13.6 ms/tok | 16.86 ms/tok | 59.3 |
+| `get_kernel` → `mskl_hub.Session` (this repo) | 13.76 ms/tok | 16.72 ms/tok | 59.8 |
 | `mskl_hub.cli bench` (same path + timing harness) | 13.9 ms/tok | 17.09 ms/tok | 58.5 |
 
 Run-to-run spread on this part is ±0.4 ms/token, so the three are the same

@@ -99,7 +99,7 @@ Qwen3.5-0.8B Q4_0 at parity with the submodule build:
 ```
 get_kernel -> _mskl_hub  (1.0.0)
 greedy      -> MATCH (32/32)
-decode      -> 16.86 ms/token, 59.3 tok/s     (submodule: 16.68 ms/token, 59.9 tok/s)
+decode      -> 16.72 ms/token, 59.8 tok/s     (submodule: 16.68 ms/token, 59.9 tok/s)
 ```
 
 See [docs/VALIDATION.md](docs/VALIDATION.md) for the evidence and

@@ -12,6 +12,7 @@ get a test:
 from __future__ import annotations
 
 import json
+import os
 import struct
 import sys
 from pathlib import Path
@@ -206,6 +207,60 @@ def test_session_refuses_to_open_without_weights():
     s = Session(k)
     with pytest.raises(SessionError, match="weights"):
         s.open()
+
+
+# -- the published entry point ----------------------------------------------
+
+
+@needs_variant
+def test_get_kernel_resolves_and_runs_the_published_entry_point(monkeypatch):
+    """The variant must load through `get_kernel(repo_id, version=N)`.
+
+    `get_local_kernel` is the devshell path; `get_kernel` is what an application
+    calls against a published kernel, and it is the one that takes a version and
+    builds the resolver chain. The bytes come from `LOCAL_KERNELS` (the override
+    `kernel-builder devshell` uses) so the test does not need the network, but
+    everything after the resolver is the real path. Note the path is *relative*:
+    `LOCAL_KERNELS` splits on `:`, so an absolute Windows path is unparseable.
+    """
+    rel = VARIANT.relative_to(Path.cwd())
+    monkeypatch.setenv("LOCAL_KERNELS", f"yuduow/mskl-hub={rel.as_posix()}")
+    from kernels import get_kernel
+
+    module = get_kernel("yuduow/mskl-hub", version=1)
+    assert module.__version__
+    assert "Session" in module.__all__
+    assert Path(module.__file__).resolve().parent == VARIANT
+
+
+@needs_variant
+def test_get_kernel_rejects_a_tampered_variant():
+    """The digest must actually be enforced, not merely recorded.
+
+    A separate copy is used so the real variant is never modified. This is the
+    check that distinguishes "we computed a digest" from "the loader checks it".
+
+    The copy has to sit under the current directory: `LOCAL_KERNELS` splits on
+    `:`, so a pytest `tmp_path` (absolute, drive-lettered) cannot be expressed.
+    """
+    import shutil
+
+    copy = ROOT / "build" / "_tamper-test" / "sdk-v73"
+    shutil.rmtree(copy.parent, ignore_errors=True)
+    shutil.copytree(VARIANT, copy, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    try:
+        target = copy / "mskl_hub" / "session.py"
+        target.write_text(target.read_text(encoding="utf-8") + "\n# tampered\n", encoding="utf-8")
+        rel = copy.relative_to(Path.cwd())
+        os.environ["LOCAL_KERNELS"] = f"yuduow/mskl-hub={rel.as_posix()}"
+        from kernels import get_kernel
+
+        with pytest.raises(Exception) as exc:
+            get_kernel("yuduow/mskl-hub", version=1)
+        assert "do not match the digest" in str(exc.value)
+    finally:
+        os.environ.pop("LOCAL_KERNELS", None)
+        shutil.rmtree(copy.parent, ignore_errors=True)
 
 
 # -- public API --------------------------------------------------------------

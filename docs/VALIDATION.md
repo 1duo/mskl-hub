@@ -9,21 +9,39 @@ anything against the submodule build it replaces.
 
 ## 1. The Hub loader resolves the variant
 
+The variant is loaded through the **published** entry point, not only the
+devshell one:
+
 ```
-get_kernel -> _mskl_hub  (1.0.0)
-public API  -> 16 symbols: Kernel, KernelNotFound, Variant, find_variant,
-               get_mskl, ArenaLayout ...
+resolved via get_kernel('yuduow/mskl-hub', version=1)
+module       _mskl_hub 1.0.0  (16 public symbols)
+plan         qwen3_5_0_8b spec ceb088ac (24 layers, ctx 2048, vocab 248320)
 ```
 
-`get_local_kernel(<variant dir>)` is the Hub's own import path (`kernel-builder
-devshell` uses it). It ran the real `DigestValidator`, `DependencyValidator`,
-`MinverValidator` and `DirtyValidator`, then imported the variant. Two contract
-violations it caught during development, both now fixed:
+`get_kernel(repo_id, version=N)` is what an application calls. It runs version
+resolution, the resolver chain, `DigestValidator`, `DependencyValidator`,
+`MinverValidator`, `DirtyValidator` and a uniquely-named import. The bytes came
+from `LOCAL_KERNELS` — the override `kernel-builder devshell` uses — so no
+network was involved; everything after the resolver is the real path.
+
+Two contract violations the real loader caught during development, both fixed:
 
 | Failure | Cause | Fix |
 |---|---|---|
 | `Unknown file: CARD.md` | a shipped file not covered by `metadata.digest.files` | the card is written before the digest |
 | `Missing file: __pycache__/...pyc` | interpreter byproduct hashed into the digest | `clean_bytecode()` before digesting |
+
+And the digest is *enforced*, not merely recorded — appending one comment line to
+`mskl_hub/session.py` and reloading:
+
+```
+REJECTED: RuntimeError
+Kernel 'mskl-hub' variant 'sdk-v73': the files do not match the digest in the
+metadata, so they may have been modified:
+```
+
+`tests/test_contract.py::test_get_kernel_rejects_a_tampered_variant` keeps that
+true.
 
 ## 2. The plan reproduces the compiled layout byte-for-byte
 
@@ -43,13 +61,14 @@ arena total 605698176 == 605698176
 Qwen3.5-0.8B Q4_0, prompt `760,6511,314,9338,369`, greedy, 32 tokens:
 
 ```
+resolved via get_kernel('yuduow/mskl-hub', version=1)
 tokens      -> [11751, 13, 198, 760, 6511, 314, 9338, 369, 11751, 13, 198, 760,
                 6511, 314, 9338, 369, 11751, 13, 198, 760, 6511, 314, 9338, 369,
                 11751, 13, 198, 760, 6511, 314, 9338, 369]
 reference   -> (identical)
 greedy      -> MATCH (32/32)
-prefill     -> 13.83 ms/token
-decode      -> 16.84 ms/token, 59.4 tok/s
+prefill     -> 13.76 ms/token
+decode      -> 16.72 ms/token, 59.8 tok/s
 ```
 
 ## 4. Parity with the submodule build
@@ -92,12 +111,43 @@ Linux build host (docs/REBUILD.md).
   `mojo` binary and `libmojo-compiler-plugin.so` are not present, so
   `builds/build.py` stops at its toolchain preflight. The staged variant reuses
   an image built on the Linux build host by the same source tree.
-* **Upload / download from the Hub.** The repository has no HF credentials in
-  this environment, so the variant was resolved from disk with the Hub's own
-  loader. The packaging, digest, metadata and import contract are the real ones;
-  only the HTTP transfer is untested. `tools/publish.py` performs it.
+* **The HTTP transfer to the Hub.** There is no Hugging Face token in this
+  environment (`hf auth whoami` → `Not logged in`; no token file, no `HF_TOKEN`),
+  so `tools/publish.py` was exercised only up to the upload call. Everything the
+  upload would carry is validated: the digest, the metadata contract, the signed
+  catalog, the build record. What is *not* proven is that
+  `get_kernel("yuduow/mskl-hub", version=1)` over the network returns the same
+  bytes that were tested — which is a statement about the transfer, not about
+  the artifact.
+* **The `yuduow` namespace.** The repository is published at
+  `github.com/1duo/mskl-hub`: `yuduow` is a separate GitHub *user* account, and
+  the three credentials available here (`1duo`, `yuduow_QCOM`, `qti-yuduo`) do
+  not control it — `gh api repos/yuduow/mskl-hub` returns 404 and
+  `gh api user/memberships/orgs/yuduow` returns 404. Nothing in the code depends
+  on the namespace: `get_mskl(repo_id=...)` and `publish.py --repo ...` take it
+  as a parameter, and the variant's own identity is `metadata.name`.
 * **An HF-format `libmskl_skel.so`.** The staged image is the deployed
   `hexmo`-interface build, shipped under its signed name; `mskl_hub` derives the
   interface from the filename. `builds/build.py --iface mskl` produces the
   `mskl`-interface image, and the runtime already parameterises the name with
   `-DHEXMO_IFACE`.
+
+## 7. What would close the remaining gap
+
+Two credentials, neither of which is present:
+
+```sh
+# 1. the yuduow GitHub namespace (a user account, not an org)
+gh auth login --hostname github.com --user yuduow
+git remote set-url origin https://github.com/yuduow/mskl-hub.git
+git push -u origin main
+
+# 2. a Hugging Face token with write access
+hf auth login --token "$HF_TOKEN"
+python tools/publish.py --repo yuduow/mskl-hub --variant build/sdk-v73 --version 1
+python tests/e2e_device.py --variant build/sdk-v73 --mode get_kernel ...
+```
+
+After that, `tests/e2e_device.py --mode get_kernel` becomes a network test
+instead of a `LOCAL_KERNELS` one, with no code change: the resolver is already
+the published one.
