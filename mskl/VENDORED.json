@@ -1,0 +1,10 @@
+{
+  "upstream": "https://github.qualcomm.com/yuduow/mskl.git",
+  "commit": "07a46a8712149663fe700afa8d001f31db9d5827",
+  "commit_subject": "Import v73 HMX packets from qaic_std.hmx_isa_v73",
+  "commit_date": "2026-12-01T16:01:23-08:00",
+  "branch": "HEAD",
+  "abi": 4,
+  "files": 47,
+  "sha256": "ff98d10a7a3e08038427196ed9a98a30e7d4ac6298addf361a6098659a36e990"
+}

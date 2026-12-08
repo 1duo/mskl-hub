@@ -1,0 +1,319 @@
+"""Kernel tuning knobs: declarations and defaults.
+
+Every knob is declared here exactly once, with the value a model gets when its spec does not choose one.
+A model overrides knobs in its spec (`ModelSpec.tune`); `maxmo/model/gen.py` writes the merged file to
+`maxmo/gen/<model>/tune.mojo`, the `tune` module the kernels import. This file is the template, not a module:
+it is named `.mojo.in` because Mojo resolves `from tune import` to a `tune.mojo` beside the importing file
+before any include path. See a model's generated `tune.mojo` for the values it ships with. A trial
+(auto-research) overrides a knob for one model only.
+"""
+
+# Minimum output rows before a layer projection uses the DMA path.
+comptime DMA_MIN_N = 512
+
+# Contiguous 32-row tiles per single DMA descriptor (amortizes the per-copy
+# fixed cost).  The kernel clamps this to the 160 KiB VTCM slot.
+comptime LAYER_GROUP = 1
+comptime HEAD_GROUP = 4
+comptime GATEUP_GROUP = 1
+
+# Fuse the gated RMSNorm (ssm_norm + SiLU(z)) into the GDN step kernel.
+
+# Two-stage int8 activation (int8 codes + int8 residual codes). Halves the
+# inner-loop work when disabled at some accuracy cost.
+
+# Split the fused gate/up kernel into two single-stream GEMVs plus one
+# SiLU+quant kernel. The single-stream DMA rate is ~40 GB/s vs ~26 GB/s for
+# the dual-stream fused kernel.
+comptime GATEUP_SPLIT = False
+
+# With GATEUP_SPLIT, run gate and up through one DMA ring (maxmo_gemv_two_i8) so up's first
+# tile is in flight while gate's last tile is computed.
+
+# With GATEUP_SPLIT: the up GEMV applies silu(gate)*up and the activation quantization in its tile
+# epilogue (maxmo_gemv_up_silu_quant), dropping the fp32 up store, the SiLU pass and one barrier.
+comptime GATEUP_FUSE_UP = False
+
+# Interleaved gate/up tile pairs appended at GATEUP0 (a byte offset into the model's arena, written by
+# `repack.py gateup`). Each pair is one contiguous DMA descriptor instead of two streams. GATEUP0 is only read
+# when GATEUP_PAIR is on, and must then be set per model to that model's repack base.
+
+# LFM3 attention q/k/v/gate packed into one appended stream per layer
+# (97 tiles/layer: 64 q + 16 k + 16 v + 1 gate). Requires the repack
+# (`python maxmo/scripts/repack.py attn --model lfm3_1_7b`), whose base offset lives in repack.py. Ignored for
+# models without a separate head gate (ATTN_GATE_MODE != 2), so it is safe for Qwen.
+
+# Stage the GDN conv's cold state ring and taps into VTCM on the idle worker
+# during the projection group, then run the conv from VTCM (Qwen only; LFM3 has
+# no GDN layers).
+
+# Store the K/V cache as fp16 instead of fp32, matching llama.cpp's default f16
+# KV. The arena region stays fp32-sized so the layout and weights are unchanged:
+# each slot uses the first half of its fp32 slot, and attention widens back to
+# fp32 for the dot product and softmax. This halves the KV bytes streamed per
+# token (Qwen ~25 MB, LFM3 ~44 MB at 2K).
+
+# Use the grouped, 64-lane-vector-softmax attention kernel (f32 KV) above 64
+# tokens. It shares each K/V load across the query heads of a GQA group and
+# vectorizes the exp pass, which is the 2K-context bottleneck; below 64 tokens
+# the original per-head kernel is selected. Shipped default (maxmo59/60).
+
+# Context length below which the per-head attention kernel is used instead of the fast one. 64 was tuned
+# on Qwen3.5-0.8B (HD 256, 8 q heads); Qwen3-4B (HD 128, 32 q heads, 8 subgroups) prefers the fast kernel earlier.
+comptime ATTN_FAST_MIN = 64
+
+# K/V L2 prefetch in the fast attention kernel: hint ATTN_PF_ROWS rows ahead, one hint per
+# ATTN_PF_BLOCK rows covering that many rows. 16/1 is the shipped stream (one 512-1024 B hint per
+# step); longer blocks issue fewer, larger hints.
+comptime ATTN_PF_ROWS = 16
+comptime ATTN_PF_BLOCK = 1
+
+# Fast attention score pass in 32-key blocks: per-key products are parked as 32-lane partials
+# and transposed into one score vector with a deinterleave-add tree (see maxmo_attn_f32_fast).
+# Changes the qk summation order, so it is gated like any numerical change.
+comptime ATTN_VEC = False
+
+# Fast attention: stage K and V into the worker's VTCM DMA slots 32 keys at a time, double-buffered,
+# instead of l2fetch hints on 512 B rows (needs ATTN_VEC and ATTN_QF for the tiled loops).
+comptime ATTN_DMA = False
+
+# Fast attention score pass: process the subgroup's heads in ATTN_QSPLIT passes over the VTCM K tile so
+# the live Q vectors fit the register file (1 = all heads per key, the old shape). Needs ATTN_VEC + ATTN_QF.
+comptime ATTN_QSPLIT = 1
+
+# int8 K cache (per-key absmax scale, 32-key tiles [HD/4][32][4]) scored with vrmpybus: 4 instructions per
+# 32 keys x 4 dims instead of qf32 multiply/add pairs plus a transpose tree. Fast attention only; q is
+# quantized per head to int8 for the dot. Host probe (kv_int8_probe.py): cos 0.99976, greedy to the tie.
+comptime ATTN_K8 = False
+# 32-key K tiles scored per loop iteration in the ATTN_K8 pass (q words reused across tiles).
+comptime ATTN_K8_TILES = 1
+# int8 K/V tiles of l2fetch lookahead in the ATTN_K8/ATTN_V8 loops (1 = the next tile).
+comptime ATTN_K8_PF = 1
+# Stage int8 K into VTCM DMA slots this many 32-key tiles per DMA, double-buffered (0 = read DDR with l2fetch).
+comptime ATTN_K8_DMA = 0
+# int8 score pass head-outer so one head's 8 q words per dim block stay in scalar registers.
+# Independent vrmpy accumulator chains per head in the int8 score pass (1 or 2).
+comptime ATTN_K8_CHAINS = 1
+
+# FFN SiLU via the vector tanh (sigmoid(x) = 0.5 + 0.5 tanh(x/2)) instead of exp + divide.
+comptime SILU_TANH = False
+
+# qk-norm, RoPE and the K/V append in one per-head phase (same head-to-worker striding), two barriers fewer.
+comptime QKNR_FUSE = False
+
+# Fast attention epilogue writes the o-projection's int8 activation blocks (no quant pass, one barrier fewer).
+
+# Start the first DMA group of the q / o / gate / up GEMVs before the barrier + norm/quant phase preceding them.
+comptime GEMV_PRIME = False
+
+# int8 V cache (same tiles/scales, [HD/32][8 key groups][32 dims][4 keys]) for a vrmpybus value pass; the
+# softmax weights times the V scale are quantized per 32-key tile and 32-dim block. Fast attention only.
+comptime ATTN_V8 = False
+
+
+
+
+# Fast attention value pass with qf32 accumulators (one IEEE conversion per head at the end).
+comptime ATTN_QF = False
+
+# Measurement probe for the ternary GEMV (never ship non-zero): 1 = DMA only (tile compute skipped),
+# 2 = compute only (one DMA, then the same VTCM tile is reused), 3 = neither (the rest of the token).  Output is garbage; use for timing only.
+comptime T2_PROBE = 0
+
+# Ternary GEMV: tiles per DMA descriptor (clamped to the VTCM slot) and whether two resident tiles are computed
+# together, sharing the activation loads, scale splat and sum correction.  Pairing needs T2_GROUP >= 2.
+comptime T2_GROUP = 1
+
+# GDN alpha/beta (fp32 [heads, hidden]) matvec: 1 = give each worker a contiguous row range and l2fetch it before
+# the layer's norm phase, so the 1 MiB-per-layer read overlaps the norm and barrier instead of stalling on strided rows.
+comptime AB_PREFETCH = False
+
+# Start each ternary GEMV's first weight tile (per worker, slot 0) before the norm / rotation / GDN-step phase that
+# precedes it, so the cold-start DMA latency overlaps that work.  The GEMV is told via kind bit 5 (32).
+comptime T2_PRIME = False
+
+# GDN conv SiLU through the vector tanh (no divide); see SILU_TANH.  Changes the conv output in the last bits.
+comptime CONV_TANH = False
+comptime T2_PAIR = False
+
+# When one tile fits a DMA slot but two do not (the 9B ffn_down, K=12288), still compute two tiles together by
+# giving each its own slot (chained descriptors, two slot-pairs alternating).
+comptime T2_SPLITPAIR = False
+
+# q4_0 GEMV: convert two blocks' fp16 scale rows per aligned 128-byte load (one 64-lane convert)
+# instead of one unaligned 64-byte load and convert per block. Bit-identical results.
+
+# ---- prefill (HMX skel only; ignored by decode) ----
+# Output-row tiles (of 32) per HMX job in a q4_0 prefill projection: larger groups amortise the per-job barrier,
+# smaller ones start HMX sooner and need less VTCM. Capped by what fits beside the activation tiles.
+comptime PF_N_TILES = 8
+
+# Prefill GDN conv SiLU through the vector tanh, independently of the decode CONV_TANH: the fp32 divide in
+# sigmoid lowers to 32 scalar reciprocals per vector, which dominated the prefill conv (1.9 us per 64 lanes).
+# Changes the conv output in the last bits; the prefill gate (logits vs the decode path) decides.
+comptime PF_CONV_TANH = True
+
+# The same tanh SiLU for the prefill recurrence's gated RMSNorm output (z * sigmoid(z) per value lane).
+comptime PF_GATE_TANH = True
+
+# Independent partial accumulators for the prefill recurrence's two 128-row reductions (kv = S^T k, o = S^T q).
+# One accumulator is the decode kernel's exact summation order; the row loop is then a serial chain of
+# multiply -> qf32 convert -> add and runs at ~3x its op count. 2 or 4 split the chain (summation order changes in
+# the last bits; the prefill gate decides).
+comptime PF_GDN_ACC = 1
+
+# Prefill SwiGLU silu(gate) * up through the vector tanh (no fp32 divide), all rows in one pass.
+comptime PF_SILU_TANH = True
+
+
+# Prefill attention rows through decode's grouped, vector-exp kernel (maxmo_attn_f32_fast) once a row's key count
+# reaches ATTN_FAST_MIN, as decode does; False keeps the per-head scalar-exp kernel for every row.
+comptime PF_ATTN_FAST = True
+
+# Prefill GDN recurrence in the chunked (WY) form with its products on HMX (attn_gdn_chunk.mojo), the form
+# llama.cpp's hmx-chunked kernel uses; False keeps the per-token recurrence (maxmo_gdn_rows_f32).
+comptime PF_GDN_CHUNK = True
+
+# Prefill causal attention as a flash-attention block on HMX (attn_gqa_prefill.mojo) instead of the decode kernel
+# per row: Q K^T and P V over 64-key blocks with an fp32 online softmax, all rows of the prompt chunk at once.
+comptime PF_ATTN_HMX = True
+
+
+
+# Prefill projection output unpack: fp16 tile row pair -> two fp32 rows with the native widening multiply
+# (vmpy.qf32.hf by 1.0, then vconv.sf.qf32), which also splits the even / odd lanes; False keeps
+# deinterleave + .cast (an integer emulation of the fp16 -> fp32 convert on this target).
+comptime PF_UNPACK_NATIVE = True
+
+# Prefill projection weights: DMA each group's tiles DDR -> VTCM one group ahead (llama.cpp's pipeline) and
+# dequantize from VTCM, instead of loading DDR directly behind an L2 hint.
+comptime PF_W_DMA = True
+
+# Prefill chunked GDN solve: T = (I + L)^-1 on HVX over 64-lane rows (a third of the vector work of the 128-lane
+# forward substitution), u = T R on HMX in fp16 (llama.cpp's form); False keeps the fp32 forward substitution.
+comptime PF_GDN_TSOLVE = True
+
+# Prefill projections of the same input (q k v z, beta alpha, gate up): pack x's fp16 activation tiles once and
+# reuse them from the VTCM, instead of once per projection (the pack was a third of the projection time).
+comptime PF_ACT_REUSE = True
+
+# Prefill SwiGLU inside the down projection's activation pack (maxmo_hmx_pack_swiglu: fp16 tiles of silu(gate) *
+# up) instead of a separate pass writing the fp32 product and the pack reading it back. (In the up projection's
+# unpack instead it measured slower: that sits on the pipeline's HVX critical path.)
+comptime PF_SWIGLU_FUSE = True
+
+# Prefill SwiGLU pack: process two adjacent 32-column blocks in one 128-lane silu (the polynomial has four
+# independent chains) instead of one 64-lane block at a time.
+comptime PF_SWIGLU_WIDE = False
+
+# Prefill SwiGLU pack: issue the next row pair's L2 hints. False is a diagnostic for hint overhead.
+comptime PF_SWIGLU_PF = True
+
+# Prefill SwiGLU pass and attention output gate: sigmoid as 1 / (1 + 2^(-g log2 e)) inline (polynomial 2^x,
+# Newton reciprocal: prim_hvx _sigmoid_fast) instead of the runtime tanh call / the fp32 divide.
+comptime PF_SILU_FAST = True
+
+# Prefill GDN conv row-major (each row one contiguous read, taps from the earlier input rows) with the inline
+# SiLU, instead of each worker walking its 64-channel columns down all m rows.
+comptime PF_CONV_ROWS = True
+
+# Prefill chunked GDN: 2-D L2 hints for the next chunk's q / k / v columns and this chunk's z rows (the prep
+# otherwise walks 64 rows 24 KiB apart straight from DDR).
+comptime PF_GDN_PF = True
+
+# Prefill chunked GDN: the q / k and output RMS norms over all 64 tokens at once (partial sums, a transpose and
+# a vector rsqrt) instead of a cross-lane reduce and a scalar sqrt + divide per token; the output gate's SiLU
+# inline (_silu_fast).
+comptime PF_GDN_VNORM = True
+
+# Prefill chunked GDN solve by blocks: the two 32 x 32 diagonal inverses on HVX (interleaved, half the vector
+# work of the 64-row build) and T10 = -T11 L10 T00 as two HMX products (llama.cpp's form). Implies the T R form.
+comptime PF_GDN_BLOCKT = True
+
+# Prefill projections: L2 hints for the activation rows (packed as whole row pairs per worker) and for each
+# group's output block a step before its unpack writes it, as the SwiGLU pack does.
+comptime PF_PROJ_PF = True
+
+# Prefill chunked GDN: DMA the next (head, chunk)'s q / k / v rows into VTCM (three 2-D descriptors, one chunk
+# ahead) instead of loading the strided columns from DDR in the prep.
+comptime PF_GDN_DMA = True
+
+# Prefill chunked GDN: copy the two 32 x 32 L blocks of the block solve to the (cached) stack before the inverse
+# reads them one scalar at a time, and keep the per-token scalar rows (beta, gam, lam, ...) there, instead of
+# scalar loads from VTCM (a VTCM scalar load is uncached and slow).
+comptime PF_GDN_LSTACK = True
+
+# Prefill HMX attention: the online softmax's running max / sum rows on the stack instead of in VTCM.
+comptime PF_ATTN_STACK = True
+
+# Prefill attention keys per block: 64 (one 64-lane softmax vector per round) or 128 (two halves; half the
+# block barriers and HMX QK/PV fires for the same key count).
+comptime PF_ATTN_KB = 64
+
+# Prefill q4_0 dequant: aligned vector loads / stores (the staged blocks and the HMX tiles are 128-byte aligned)
+# instead of the unaligned vmemu forms the compiler picks without the hint.
+comptime PF_ALIGNED = True
+
+# Prefill chunked GDN (with PF_GDN_DMA): DMA the z rows in with q / k / v, and write the gated outputs to VTCM
+# then DMA them to DDR (2-D), instead of strided DDR loads and stores in the finish.
+comptime PF_GDN_IO = True
+
+# Prefill FFN with the gate projection's output resident in the VTCM as fp16 activation tiles, the SwiGLU in the
+# up projection's unpack, and the down projection reading the tiles: no fp32 gate / up rows through DDR.
+comptime PF_FFN_VTCM = True
+
+# Mixed chunk: run the attention (and qkv) at the full chunk, then the FFN as two halves, each with its own row
+# count.  The FFN activation (the down projection's [rows][INTER] fp16) is what limits the chunk; halving the rows
+# halves it.  PF_MIXED_MIN is the smallest chunk that splits: 512 for the models tuned at 512, lower for a model
+# whose INTER/weights make the unsplit activation too large (Bonsai 27B: 64, which lets it run 256-320-row chunks).
+comptime PF_MIXED_FFN = False
+comptime PF_MIXED_MIN = 512
+
+
+# Prefill HMX attention: 32-row query tiles per (KV head, query block) item. 2 halves the lockstep rounds (four
+# barriers per 64-key block each) and doubles every HMX job; 1 keeps 32-row items.
+comptime PF_ATTN_QT = 4
+
+# Prefill HMX attention softmax: e^x inline (prim_hvx _exp_fast) instead of the runtime vector exp call.
+comptime PF_EXP_FAST = True
+
+# Prefill attention softmax exp: use the degree-3 2^f polynomial (max relative error 1.4e-4) instead of the
+# degree-5 one. The softmax P error is far below the logits gate; the two saved FMAs shorten the hot loop.
+comptime PF_EXP_DEG3 = False
+
+# Prefill projection pipeline: when the VTCM leaves room for fewer output-row tiles per step than HVX workers
+# (large K at long chunks, e.g. Qwen3-4B's K = 9728 down projection), split each step's dequant by blocks over all
+# workers behind one more barrier, instead of whole tiles (which idles the workers without one).
+comptime PF_FINE_DEQ = True
+
+# Prefill t2 dequant item loop: independent 32 x 32 blocks per iteration (1 = one block, 2 = two).  Each block's
+# vlut / deinterleave / store chain is independent, so a second block fills the first one's latency bubbles; the
+# fine path (a one-tile group) is dequant-bound and is what this targets.
+comptime PF_T2_UNROLL = 1
+
+# Prefill t2 dequant expansion: index each nibble (two adjacent 2-bit codes) with two 16-entry word tables, so one
+# mask plus one shift per half replace the three shift/mask pairs of the per-plane form.  The low nibble holds s and
+# s+1, the high nibble s+2 and s+3; both lookups use the same nibble.  Same values, fewer expansion ops: the down
+# projection's fine path is instruction-bound (docs/BONSAI.md).
+comptime PF_T2_NIBBLE = False
+
+# Prefill fine-path t2 staging: when a group is one output tile (the FFN down projection), each worker stages its
+# own contiguous quarter of the tile's data *and* scales planes with one linked DMA chain and dequantizes exactly
+# those bytes.  The cross-worker publish barrier the fine path needs disappears; the trade is two short chained
+# copies per worker instead of one whole-tile copy.
+comptime PF_T2_STAGE_K = False
+
+# Prefill RMS norms (rows and per-head q / k): the vector Newton rsqrt instead of a scalar sqrt and divide.
+
+# Prefill q4_0 dequant: blocks per loop iteration (1 = one block's load -> vlut16 -> scale -> store chain at a time).
+comptime PF_DEQ_UNROLL = 1
+
+# Prefill q4_0 dequant: load a block's four input vectors before the first tile store, so the four independent
+# permute -> lookup -> scale chains can interleave (the tile stores may alias the weight loads as far as the compiler
+# can tell, which serialised them).
+comptime PF_DEQ_LOADS = False
+
+# Sandwich-norm models (LFM3): the operator-output and FFN-down projections keep their fp16 result resident in
+# the top of the VTCM (HMX stores the tiles directly, no unpack, no fp32 round trip through DDR) and the post-norm
+# add reads it from there.
+comptime PF_RES_OUT = False

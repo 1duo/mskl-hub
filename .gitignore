@@ -1,0 +1,34 @@
+# Local artifacts. The repository is sources, tools and the package; builds and
+# packed weights are produced, not committed.
+
+# Build outputs
+build/
+.mskl-export/
+.mskl-export.tar
+
+# Packed model arenas (500 MiB - 1.5 GiB each) and tokenizers
+weights/
+*.hexmo.bin
+tokenizers/
+*.gguf
+*.safetensors
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+.venv/
+venv/
+
+# Device / platform byproducts
+*.o
+*.obj
+*.elf.txt
+elf.txt
+kernel_config.h
+
+# Local notes
+scratch/
+*.log

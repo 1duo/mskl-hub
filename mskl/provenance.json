@@ -1,0 +1,20 @@
+{
+  "library": "mskl",
+  "full_name": "Mojo Snapdragon Kernel Library",
+  "abi": 1,
+  "extracted": "2026-11-23",
+  "base_consumer": "maxmo",
+  "sources": {
+    "maxmo": {
+      "repo": "https://github.qualcomm.com/yuduow/maxmo.git",
+      "commit": "f5ed175e01e0cb8910bffaa7ec77b5d91724fa76",
+      "path": "kernels/src/kernels"
+    },
+    "hexmo": {
+      "repo": "https://github.qualcomm.com/yuduow/hexmo.git",
+      "commit": "fab2b06e5d15a2d1d8f06c3cb975c24adc28f05d",
+      "path": "hexmo/kernels"
+    }
+  },
+  "notes": "v0.0.1 preserves the maxmo kernel source byte-for-byte so the first submodule swap is artifact-identical. hexmo history is merged for provenance; its unique diffusion kernels are not part of the token library yet."
+}

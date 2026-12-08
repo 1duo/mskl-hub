@@ -1,0 +1,21 @@
+#include "AEEStdDef.idl"
+#include "remote.idl"
+
+interface hexmo : remote_handle64 {
+  // Run one op. Tensor arguments are (offset,size) views into the mapped arena; scalars ride in the command.
+  // The DSP forms and bounds-checks every pointer.
+  AEEResult execute(inrout sequence<octet> arena, in sequence<unsigned long> command);
+  AEEResult stats(rout sequence<unsigned long> values);
+  // Same as execute, for models whose weights do not fit one call arena. Layout weight bytes
+  // [0, split0) are in w0, [split0, split1) in w1 and [split1, wbytes) at the start of `arena`, which
+  // then carries the KV, state, RoPE and table views rebased by split1. Each invoke buffer stays
+  // below ~1 GiB so it fits one DSP virtual-address region on every target (docs/PERF.md).
+  AEEResult execute_split(in sequence<octet> w0, in sequence<octet> w1, inrout sequence<octet> arena,
+                          in sequence<unsigned long> command, in unsigned long split0,
+                          in unsigned long split1, in unsigned long wbytes);
+  // Windowed decode: `w` carries the packed weights of the layers in the command's [layer_lo, +n_layers)
+  // window, `arena` carries only the state (KV, recurrent state, conv history, RoPE, table, scratch). The
+  // table in the arena holds offsets relative to `w`, one table per window, so the weight blob may exceed
+  // this process's address space and be mapped window by window.
+  AEEResult execute_window(in sequence<octet> w, inrout sequence<octet> arena, in sequence<unsigned long> command);
+};

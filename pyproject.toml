@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mskl-hub"
+version = "1.0.0"
+description = "MSKL (Mojo Snapdragon Kernel Library) as a Hugging Face Hub kernel"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "Apache-2.0" }
+authors = [{ name = "Yuduo Wu" }]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "License :: OSI Approved :: Apache Software License",
+  "Operating System :: Microsoft :: Windows",
+  "Operating System :: POSIX :: Linux",
+]
+dependencies = ["numpy>=1.24"]
+
+[project.optional-dependencies]
+# The Hub path. `kernel-builder` is not a dependency: it cannot build a Hexagon
+# image, so this repository ships the artifact and uses `kernels` only to load.
+hub = ["kernels>=0.19"]
+test = ["pytest>=7"]
+
+[project.scripts]
+mskl_hub = "mskl_hub.cli:main"
+
+[tool.setuptools]
+packages = ["mskl_hub"]
+include-package-data = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+markers = [
+  "device: needs a Snapdragon CDSP and a packed arena",
+]

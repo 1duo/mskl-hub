@@ -1,0 +1,34 @@
+[general]
+name = "mskl-hub"
+version = 1
+edition = 6
+license = "Apache-2.0"
+upstream = "https://github.com/yuduow/mskl-hub"
+source = "https://github.com/yuduow/mskl-hub"
+# `cpu` is not a claim that MSKL runs on the host CPU. It is the only value of
+# `backend.type` the `kernels` metadata parser accepts for a package that links
+# no accelerator runtime into the Python process. The accelerator is a Hexagon
+# CDSP, described in [mskl] below and in metadata.json.
+backends = ["cpu"]
+
+[general.hub]
+repo-id = "yuduow/mskl-hub"
+
+# No `[torch]` / `[tvm-ffi]` section: there is no host extension to compile.
+# The payload is cross-compiled by the Modular Mojo + Hexagon SDK toolchain,
+# which kernel-builder's Nix recipes do not carry. This file is therefore the
+# *declaration* of the kernel (what it is, what it targets, how it is
+# versioned); builds/build.py is the equivalent of kernel-builder for it.
+
+[kernel.mskl]
+# The Hexagon ISA targets this repository can produce. A v73 image runs
+# unchanged on v81 and v85; v81-only kernels do not exist yet, so the list is
+# what has been measured, not what is theoretically possible.
+targets = ["v73"]
+
+[kernel.mskl.hexagon]
+# Device facts that a consumer can use to predict whether a variant fits before
+# downloading it. Values are the X Elite (X1E78100) profile.
+vtcm_mb = 8
+hvx_128b = 4
+arch_min = "v73"
