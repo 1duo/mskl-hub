@@ -17,15 +17,15 @@ import struct
 import sys
 from pathlib import Path
 
-import pytest
 import numpy as np
+import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from mskl_hub import kernel as K  # noqa: E402
-from mskl_hub import model as M  # noqa: E402
-from mskl_hub.session import Session, SessionError, load_plan  # noqa: E402
+from mskl_hub import kernel as K
+from mskl_hub import model as M
+from mskl_hub.session import Session, SessionError, load_plan
 
 VARIANT = ROOT / "build" / "sdk-v73"
 HEXMO = Path(r"C:\Users\yuduow\Work\hexmo-mskl-latest")
@@ -140,7 +140,7 @@ def test_session_table_is_uint32():
         pytest.skip("no staged plan")
     kernel = K.get_mskl(local=VARIANT)
     s = Session(kernel, weights=WEIGHTS / "weights.hexmo.bin", manifest=MANIFEST)
-    table = s._base_table()  # noqa: SLF001 -- the assertion is about the wire form
+    table = s._base_table()
     assert table.dtype == np.dtype("<u4")
     assert table.nbytes == s.plan.table_words * 4
 

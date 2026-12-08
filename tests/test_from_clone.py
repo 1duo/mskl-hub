@@ -37,7 +37,7 @@ def main() -> int:
                     "-Out", str(variant), "-Hexmo", str(hexmo), "-Deployed", str(models / model / "skel"),
                     "-Weights", str(hexmo / "hexmo" / "weights" / model),
                     "-Gen", str(hexmo / "hexmo" / "gen" / model)], check=True, stdout=subprocess.DEVNULL)
-    print(f"== package")
+    print("== package")
     subprocess.run([sys.executable, str(ROOT / "builds" / "package.py"), "--variant", str(variant),
                     "--skel", "libhexmo_skel.so", "--catalog", "libhexmo.cat"], check=True,
                    stdout=subprocess.DEVNULL)
@@ -49,7 +49,7 @@ def main() -> int:
 
     print("== load with the Hub loader")
     sys.path.insert(0, str(ROOT))
-    from kernels import get_local_kernel  # noqa: PLC0415
+    from kernels import get_local_kernel
 
     module = get_local_kernel(variant.resolve())
     print(f"   {module.__name__} {module.__version__}  ({len(module.__all__)} symbols)")

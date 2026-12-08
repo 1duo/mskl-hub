@@ -22,10 +22,8 @@ Usage::
 from __future__ import annotations
 
 import argparse
-import sys
 import time
 from dataclasses import dataclass, field
-from pathlib import Path
 
 import mskl_hub
 
@@ -44,7 +42,7 @@ class ModelService:
     _spec_hash: str | None = None
 
     @classmethod
-    def parse(cls, spec: str) -> "ModelService":
+    def parse(cls, spec: str) -> ModelService:
         """``name=variant|weights|manifest``.
 
         ``|`` rather than ``:`` because a Windows path contains a colon, and a
@@ -59,7 +57,7 @@ class ModelService:
         variant, weights, manifest = parts
         return cls(name=name, kernel_dir=variant or None, weights=weights, manifest=manifest)
 
-    def open(self) -> "ModelService":
+    def open(self) -> ModelService:
         kernel = mskl_hub.get_mskl(local=self.kernel_dir) if self.kernel_dir else mskl_hub.get_mskl()
         self.session = mskl_hub.Session(kernel, weights=self.weights, manifest=self.manifest).open()
         self._plan_name = self.session.plan.name

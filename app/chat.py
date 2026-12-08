@@ -60,7 +60,7 @@ class Tokenizer:
     """
 
     def __init__(self, path: str | Path):
-        from tokenizers import Tokenizer as _T  # noqa: PLC0415
+        from tokenizers import Tokenizer as _T
 
         p = Path(path)
         if p.is_dir():

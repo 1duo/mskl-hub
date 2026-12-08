@@ -272,7 +272,7 @@ def git_head(repo: Path) -> str:
     try:
         return subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], check=True,
                               capture_output=True, text=True).stdout.strip()
-    except Exception:
+    except (subprocess.CalledProcessError, OSError):
         return "unknown"
 
 
@@ -280,7 +280,7 @@ def first_line(exe: Path, *args) -> str:
     try:
         return subprocess.run([str(exe), *args], check=True, capture_output=True,
                               text=True).stdout.splitlines()[0]
-    except Exception:
+    except (subprocess.CalledProcessError, OSError, IndexError):
         return "unknown"
 
 

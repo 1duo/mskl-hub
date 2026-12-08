@@ -30,6 +30,7 @@ touches `metadata.json`, the plan codec, or the variant layout.
 
 ```sh
 python tools/check_mskl.py                       # vendored kernel matches its record
+python -m ruff check mskl_hub builds tools tests app   # lint
 python -m pytest tests/test_contract.py          # no device needed
 python -m pytest tests/test_device.py -m device  # Snapdragon + packed arena
 python -m mskl_hub.cli verify build/sdk-v73      # Hub compliance of a variant

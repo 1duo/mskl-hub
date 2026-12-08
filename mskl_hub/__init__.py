@@ -23,7 +23,14 @@ __version__ = "1.0.0"
 
 try:  # normal package import (a checkout, or `import mskl_hub`)
     from .kernel import Kernel, KernelNotFound, Variant, find_variant, get_mskl
-    from .model import ArenaLayout, ModelPlan, PlanError, arena_layout, build_table, rope_tables
+    from .model import (
+        ArenaLayout,
+        ModelPlan,
+        PlanError,
+        arena_layout,
+        build_table,
+        rope_tables,
+    )
     from .session import Session, SessionError, StepResult, load_plan, open_model
 except ImportError:  # the Hub loader imports this file as a bare module
     import importlib.util as _ilu
@@ -40,8 +47,21 @@ except ImportError:  # the Hub loader imports this file as a bare module
         # re-executing it would recurse. The submodules below import cleanly
         # because `mskl_hub` now resolves to this directory.
     from mskl_hub.kernel import Kernel, KernelNotFound, Variant, find_variant, get_mskl
-    from mskl_hub.model import ArenaLayout, ModelPlan, PlanError, arena_layout, build_table, rope_tables
-    from mskl_hub.session import Session, SessionError, StepResult, load_plan, open_model
+    from mskl_hub.model import (
+        ArenaLayout,
+        ModelPlan,
+        PlanError,
+        arena_layout,
+        build_table,
+        rope_tables,
+    )
+    from mskl_hub.session import (
+        Session,
+        SessionError,
+        StepResult,
+        load_plan,
+        open_model,
+    )
 
 __all__ = [
     # resolution

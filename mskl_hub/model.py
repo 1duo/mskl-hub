@@ -22,7 +22,6 @@ The two identities that matter:
 from __future__ import annotations
 
 import json
-import struct
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -124,11 +123,11 @@ class ModelPlan:
 
     @property
     def n_attn(self) -> int:
-        return sum(l["kind"] == "attention" for l in self.layers)
+        return sum(layer["kind"] == "attention" for layer in self.layers)
 
     @property
     def n_gdn(self) -> int:
-        return sum(l["kind"] == "gdn" for l in self.layers)
+        return sum(layer["kind"] == "gdn" for layer in self.layers)
 
     @property
     def table_words(self) -> int:
@@ -197,7 +196,7 @@ class ModelPlan:
     # -- construction --------------------------------------------------------
 
     @classmethod
-    def from_generated(cls, gen_json: str | Path, *, device: str | None = None, target: str | None = None) -> "ModelPlan":
+    def from_generated(cls, gen_json: str | Path, *, device: str | None = None, target: str | None = None) -> ModelPlan:
         d = json.loads(Path(gen_json).read_text())
         state = [StateSlot(s["name"], int(s["index"]), int(s["bytes"])) for s in d["state"]]
         return cls(
@@ -224,7 +223,7 @@ class ModelPlan:
 
     # -- validation ----------------------------------------------------------
 
-    def check_against(self, generated: "ModelPlan") -> None:
+    def check_against(self, generated: ModelPlan) -> None:
         """Refuse a plan whose shapes or hash differ from the skel it will drive."""
         if self.spec_hash != generated.spec_hash:
             raise PlanError(

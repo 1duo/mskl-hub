@@ -29,6 +29,7 @@ that MSKL executes on the host CPU.
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import json
 import os
@@ -75,7 +76,7 @@ class Variant:
         if mskl.get("target"):
             return str(mskl["target"])
         targets = mskl.get("targets", {})
-        return sorted(targets)[0] if targets else ""
+        return min(targets) if targets else ""
 
     @property
     def targets(self) -> dict[str, dict]:
@@ -289,10 +290,8 @@ def _load_module(variant: Variant, name: str):
         spec.loader.exec_module(module)
         return module
     finally:
-        try:
+        with contextlib.suppress(ValueError):
             sys.path.remove(str(variant.root))
-        except ValueError:
-            pass
 
 
 def get_mskl(
@@ -317,7 +316,7 @@ def get_mskl(
         return Kernel(module, variant, f"local:{Path(local).resolve()}", arch=arch)
 
     try:
-        import kernels  # noqa: PLC0415 -- optional at import time
+        import kernels
     except ImportError as exc:
         raise KernelNotFound(
             "the Hub path needs the `kernels` package: pip install kernels."

@@ -22,9 +22,9 @@ import time
 from pathlib import Path
 
 from . import __version__
-from .kernel import DEFAULT_REPO, DEFAULT_VERSION, get_mskl, find_variant
-from .model import ModelPlan, PlanError, arena_layout, build_table
-from .runtime import TransportError, dsp_info, host_target
+from .kernel import DEFAULT_REPO, DEFAULT_VERSION, find_variant, get_mskl
+from .model import PlanError, arena_layout, build_table
+from .runtime import TransportError, host_target
 from .session import Session, SessionError, load_plan
 
 
@@ -65,7 +65,7 @@ def cmd_info(args) -> int:
 
 
 def cmd_verify(args) -> int:
-    from builds.package import verify_digest  # noqa: PLC0415 -- repo tool, not shipped
+    from builds.package import verify_digest
 
     k = _kernel(args)
     meta = k.variant.metadata
@@ -165,15 +165,16 @@ def cmd_compose(args) -> int:
     """Show the application layer: what a consumer composes, in order."""
     k = _kernel(args)
     plan = load_plan(k)
-    print("1. resolve a kernel        %s v%d -> %r" % (k.repo_id, k.version, k))
-    print("2. take its plan          %s  spec %08x  (%d layers)" % (plan.name, plan.spec_hash, plan.n_layers))
-    print("3. pick a device target   %s  -> %s" % (k.target, k.skel))
+    print(f"1. resolve a kernel        {k.repo_id} v{k.version} -> {k!r}")
+    print(f"2. take its plan          {plan.name}  spec {plan.spec_hash:08x}  ({plan.n_layers} layers)")
+    print(f"3. pick a device target   {k.target}  -> {k.skel}")
     if args.manifest and args.weights:
         man = json.loads(Path(args.manifest).read_text())
-        table, wbytes = build_table(plan, man)
+        _, wbytes = build_table(plan, man)
         lay = arena_layout(plan, wbytes)
-        print("4. build the arena        %.1f MiB total = %.1f MiB weights + %.1f MiB state"
-              % (lay.total / 2**20, lay.weights_bytes / 2**20, (lay.total - lay.weights_bytes) / 2**20))
+        state_mib = (lay.total - lay.weights_bytes) / 2**20
+        print(f"4. build the arena        {lay.total / 2**20:.1f} MiB total = "
+              f"{lay.weights_bytes / 2**20:.1f} MiB weights + {state_mib:.1f} MiB state")
         print("5. run                    Session(...).generate(...)   -> next-token ids")
     else:
         print("4. build the arena        (pass --weights and --manifest to show the layout)")
@@ -202,15 +203,16 @@ def main(argv=None) -> int:
                        help="kernel version on the Hub")
         p.add_argument("--hub", action="store_true", help="resolve through the Hub even if a path exists")
         p.add_argument("--arch", help="Hexagon target to require (v73, v81, v85)")
+        return p
 
-    p = sub.add_parser("info", help="what this variant is")
-    common(p); p.set_defaults(func=cmd_info)
-    p = sub.add_parser("verify", help="digest + metadata + API contract")
-    common(p); p.set_defaults(func=cmd_verify)
-    p = sub.add_parser("plan", help="the plan the skel was compiled against")
-    common(p); p.set_defaults(func=cmd_plan)
-    p = sub.add_parser("variants", help="which variant a directory resolves to")
-    common(p); p.set_defaults(func=cmd_variants)
+    # (command, help, handler) -- `common` adds the shared selector arguments.
+    for name, help_text, handler in (
+        ("info", "what this variant is", cmd_info),
+        ("verify", "digest + metadata + API contract", cmd_verify),
+        ("plan", "the plan the skel was compiled against", cmd_plan),
+        ("variants", "which variant a directory resolves to", cmd_variants),
+    ):
+        common(sub.add_parser(name, help=help_text)).set_defaults(func=handler)
     p = sub.add_parser("run", help="generate tokens")
     common(p)
     p.add_argument("--weights", required=True, help="packed arena (weights.hexmo.bin)")

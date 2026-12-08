@@ -27,6 +27,7 @@ its own search path, so ``install=True`` copies it to ``/usr/lib/rfsa/adsp``
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import os
 import platform
@@ -121,7 +122,7 @@ def driver_store() -> str:
     with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Services\qcnspmcdm") as k:
         img = winreg.QueryValueEx(k, "ImagePath")[0].strip('"')
     if img.startswith(r"\SystemRoot"):
-        img = os.environ.get("SystemRoot", r"C:\Windows") + img[len(r"\SystemRoot"):]
+        img = os.environ.get("SYSTEMROOT", r"C:\Windows") + img[len(r"\SystemRoot"):]
     p = Path(img).parent
     if not (p / "libcdsprpc.dll").is_file():
         raise FileNotFoundError(f"no libcdsprpc.dll next to {img}")
@@ -208,10 +209,8 @@ class _Boost:
         if os.name == "nt":
             ctypes.windll.kernel32.SetThreadPriority(ctypes.windll.kernel32.GetCurrentThread(), -15)
         else:
-            try:
+            with contextlib.suppress(AttributeError, OSError):
                 os.nice(19)
-            except (AttributeError, OSError):
-                pass
         while not self._stop.is_set():
             if time.monotonic_ns() - self._last < self.HOT_NS:
                 until = time.monotonic_ns() + 1_000_000
@@ -240,7 +239,7 @@ class MappedBuffer:
             raise TransportError(f"fastrpc_mmap({nbytes}): {describe(rc)}")
 
     @classmethod
-    def from_existing(cls, rpc, domain_id: int, ptr, fd, nbytes: int) -> "MappedBuffer":
+    def from_existing(cls, rpc, domain_id: int, ptr, fd, nbytes: int) -> MappedBuffer:
         """Map a buffer that already holds data, keeping the caller's allocation."""
         self = cls.__new__(cls)
         self.rpc, self.nbytes, self.domain_id = rpc, nbytes, domain_id
@@ -436,7 +435,7 @@ class WindowArena:
 
     def release(self, index: int) -> None:
         """Symmetric with :meth:`acquire`; a slot copy needs no teardown."""
-        return None
+        return
 
     def close(self):
         for ptr, _fd, _size in self.bufs:
@@ -570,7 +569,7 @@ class SkelDevice:
 
     # -- calls ---------------------------------------------------------------
 
-    def execute(self, opcode: int, bufs, scalars_=()) -> None:
+    def execute(self, opcode: int, bufs, scalars_=()) -> None:  # noqa: RET503 -- split path returns explicit None
         self.boost.touch()
         bufs = list(bufs)
         scalars_ = list(scalars_)
@@ -637,7 +636,7 @@ class SkelDevice:
         """
         a = self.arena
         if not isinstance(a, WindowArena):
-            raise ValueError("execute_window on a device without weight windows")
+            raise TypeError("execute_window on a device without weight windows")
         self.boost.touch()
         bufs = list(bufs)
         scalars_ = list(scalars_)
@@ -734,7 +733,7 @@ def probe_capabilities(skel_path: str | Path, iface: str | None = None) -> dict[
     try:
         blob = Path(skel_path).read_bytes()
     except OSError:
-        return {name: False for name in CAPABILITY_SUFFIXES}
+        return dict.fromkeys(CAPABILITY_SUFFIXES, False)
     prefixes = [iface] if iface else ["mskl", "hexmo"]
     out = {}
     for name, suffix in CAPABILITY_SUFFIXES.items():

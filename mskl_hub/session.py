@@ -36,23 +36,18 @@ warning otherwise.
 from __future__ import annotations
 
 import json
-import os
-import warnings
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 
 from . import model as M
-from .kernel import Kernel, KernelNotFound, get_mskl
+from .kernel import Kernel, get_mskl
 from .runtime import (
     MAX_ARENA_BYTES,
     SkelDevice,
-    SplitArena,
     TransportError,
-    WindowArena,
     dsp_info,
-    host_target,
     probe_capabilities,
     split_points,
 )
@@ -165,13 +160,10 @@ class Session:
         self._manifest_data: dict | None = None
         self._pos = 0
         self._caps: Capabilities | None = None
-        self._window_layer: dict[int, tuple[int, int]] = {}
-        #: Set once a decode has run; OP_PREFILL needs this on the current skel.
-        self._prefill_warm = False
 
     # -- lifecycle -----------------------------------------------------------
 
-    def open(self, device_arch: str | None = None, *, prefill_capacity: int | None = None) -> "Session":
+    def open(self, device_arch: str | None = None, *, prefill_capacity: int | None = None) -> Session:
         """Map the arena and upload the model. Idempotent.
 
         The prefill work area is sized from the runtime's ``prefill_max_m`` when the
@@ -417,7 +409,6 @@ class Session:
         self._run(OP_DECODE, lay.views(),
                   [int(token), self._pos, int(n), flags, self.plan.spec_hash])
         self._pos += 1
-        self._prefill_warm = True
 
     def head_only(self, token: int, position: int) -> None:
         """Final norm + LM head over the residual left by a batched prefill."""
@@ -453,7 +444,7 @@ class Session:
         start = self._pos
         self._run(
             OP_DECODE,
-            lay.views() + [(scratch + 8, 4 * n), (scratch + 8 + 4 * n, 4)],
+            [*lay.views(), (scratch + 8, 4 * n), (scratch + 8 + 4 * n, 4)],
             [int(first), start, n, 0, self.plan.spec_hash, start, n],
         )
         self._pos = start + n
@@ -513,8 +504,8 @@ class Session:
             self.arena.write(self._tok_off, chunk.tobytes())
             self._run(
                 OP_PREFILL,
-                lay.views()
-                + [
+                [
+                    *lay.views(),
                     (self._tok_off, 4 * m),
                     (self._pf_off, 4 * m * self.plan.pf_row_floats),
                     (self._times_off, 1024),
@@ -541,12 +532,15 @@ class Session:
             raise SessionError("this skel does not export the KV8 conversion")
         lay = self.layout
         end = self._pos if position_end is None else int(position_end)
+        scratch_bytes = max(4 * self.plan.n_layers, 4 * lay.kv_bytes // 32)
         self._run(
             OP_KV8,
-            lay.views()[:1] + [(lay.table_off, lay.table_words * 4),
-                               (lay.kv_off, lay.kv_bytes),
-                               (lay.state_off + lay.state_offs["scratch"],
-                                max(4 * self.plan.n_layers, 4 * lay.kv_bytes // 32))],
+            [
+                *lay.views()[:1],
+                (lay.table_off, lay.table_words * 4),
+                (lay.kv_off, lay.kv_bytes),
+                (lay.state_off + lay.state_offs["scratch"], scratch_bytes),
+            ],
             [end, self.plan.spec_hash],
         )
 

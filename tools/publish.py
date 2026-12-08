@@ -22,14 +22,13 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import subprocess
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from builds.package import verify_digest  # noqa: E402
+from builds.package import verify_digest
 
 
 class PublishError(RuntimeError):
@@ -77,7 +76,7 @@ def preflight(variant: Path, repo: str, version: int, *, allow_dirty: bool) -> d
 def upload(variant: Path, repo: str, version: int, *, commit_message: str, private: bool,
            dry_run: bool) -> None:
     try:
-        from huggingface_hub import HfApi  # noqa: PLC0415
+        from huggingface_hub import HfApi
     except ImportError as exc:
         raise PublishError("publishing needs huggingface_hub: pip install huggingface_hub") from exc
 

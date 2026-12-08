@@ -29,9 +29,7 @@ Usage::
 from __future__ import annotations
 
 import argparse
-import json
 import os
-import sys
 import time
 from pathlib import Path
 
@@ -53,15 +51,15 @@ def resolve(args):
         rel = None
     if args.mode in ("get_kernel", "auto") and rel is not None and ":" not in str(rel):
         os.environ["LOCAL_KERNELS"] = f"{REPO_ID}={rel.as_posix()}"
-        from kernels import get_kernel  # noqa: PLC0415
+        from kernels import get_kernel
 
         try:
             return get_kernel(REPO_ID, version=1), f"get_kernel({REPO_ID!r}, version=1)"
-        except Exception as e:  # noqa: BLE001 -- fall through with the reason
+        except Exception as e:
             if args.mode == "get_kernel":
                 raise
             print(f"get_kernel unavailable ({e}); falling back to get_local_kernel")
-    from kernels import get_local_kernel  # noqa: PLC0415
+    from kernels import get_local_kernel
 
     return get_local_kernel(variant), "get_local_kernel(<variant>)"
 
