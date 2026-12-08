@@ -62,10 +62,10 @@ def main() -> int:
     want = json.loads((hexmo / "hexmo" / "ref" / model / "greedy.json").read_text())[: args.tokens]
     with module.Session(kernel, weights=weights, manifest=manifest) as s:
         got = s.generate(prompt, max_tokens=args.tokens)
+        plan = s.plan
     ok = got == want
     meta = kernel.variant.metadata["mskl"]
-    print(f"   plan   abi {meta['kernel_abi']}, spec {plan.spec_hash:08x}, "
-          f"image {kernel.skel.name}")
+    print(f"   plan   abi {meta['kernel_abi']}, spec {plan.spec_hash:08x}, image {kernel.skel.name}")
     print(f"   tokens {got}")
     print(f"   want   {want}")
     print(f"   {'MATCH' if ok else 'MISMATCH'}  ({sum(a == b for a, b in zip(got, want))}/{len(want)})")
