@@ -46,6 +46,18 @@ SCHED_KIND = {"attention": SCHED_ATTN, "gdn": SCHED_GDN, "conv": SCHED_CONV, "in
 KIND_ID = {"f32": 8, "q4_0": 0, "q4_1": 1, "q8_0": 2, "q5_k": 3, "q6_k": 4, "q6c": 5, "t2": 6, "f16": 7, "nvfp4": 9}
 
 
+#: The device opcode table (runtime.c). One entry per fused operation.
+OP_DECODE, OP_GEMV, OP_TEST, OP_PREFILL, OP_KV8 = 1, 2, 3, 4, 5
+
+#: `run_head` flag bits for OP_DECODE. Bit 2 (`head_only`) runs just the final
+#: norm and the LM head over a residual already in X -- that is what a batched
+#: prefill leaves behind, and a full step there would re-run the layers and
+#: append a duplicate KV entry.
+FLAG_HEAD = 1
+FLAG_PROFILE = 2
+FLAG_HEAD_ONLY = 4
+
+
 class PlanError(ValueError):
     """A plan cannot be built, or it disagrees with the skel/weights it is used with."""
 

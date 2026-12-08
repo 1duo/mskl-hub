@@ -151,3 +151,19 @@ python tests/e2e_device.py --variant build/sdk-v73 --mode get_kernel ...
 After that, `tests/e2e_device.py --mode get_kernel` becomes a network test
 instead of a `LOCAL_KERNELS` one, with no code change: the resolver is already
 the published one.
+
+## 8. Corrected: batched prefill is not usable on this build
+
+An intermediate result reported ``OP_PREFILL`` at 20-27x the per-token loop with
+cosine 1.000000. That was an invalid A/B: both arms read logits produced by a loop
+that had already run. Verified properly in fresh sessions:
+
+```
+fresh session, 32-token batched prefill        -> token 0, logits all zero
+loop first, then prefill in the same session   -> logits identical to the loop
+```
+
+The op is accepted (``calls`` increments, no refusal, timings written) and yields
+nothing usable. ``Session.prefill`` therefore runs the per-token loop, and
+``prefill_batched()`` is an explicit opt-in. ``docs/PERFORMANCE.md`` carries the
+retraction.

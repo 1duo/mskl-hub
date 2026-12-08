@@ -18,6 +18,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -125,9 +126,27 @@ def test_plan_reproduces_compiled_layout_byte_for_byte():
     assert good[108 + table_words * 4:] == M.rope_tables(plan).astype("<f4").tobytes()
 
 
+@pytest.mark.skipif(not LAYOUT.is_file(), reason="no packed weights on this machine")
+def test_session_table_is_uint32():
+    """The table written to the device must be 4-byte words, not the uint64 build form.
+
+    ``build_table`` works in uint64 because a windowed layout's offsets exceed 32
+    bits before rebasing. Writing that buffer straight to the arena gives an
+    8-byte stride; the runtime then reads every other word as zero and refuses the
+    table (REFUSE_CONTROL_TABLE_INVALID), which surfaces as a bare AEE_EBADPARM.
+    """
+    plan_path = VARIANT / "mskl_gen" / "model_gen.json"
+    if not plan_path.is_file():
+        pytest.skip("no staged plan")
+    kernel = K.get_mskl(local=VARIANT)
+    s = Session(kernel, weights=WEIGHTS / "weights.hexmo.bin", manifest=MANIFEST)
+    table = s._base_table()  # noqa: SLF001 -- the assertion is about the wire form
+    assert table.dtype == np.dtype("<u4")
+    assert table.nbytes == s.plan.table_words * 4
+
+
 def test_table_geometry_must_come_from_the_plan():
     """A plan without recorded geometry must refuse, not guess."""
-    plan = M.ModelPlan.from_generated.__func__  # noqa: F841 -- documentation aid
     with pytest.raises(M.PlanError):
         # A minimal plan with no `table` block and no fallback values.
         p = M.ModelPlan(

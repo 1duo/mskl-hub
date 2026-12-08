@@ -63,3 +63,48 @@ python -m mskl_hub.cli bench build/sdk-v73 --weights <arena> --manifest <manifes
 `bench` warms up 3 tokens, then times N decode steps and reports
 `ms_per_token` and `tokens_per_second` as JSON, so a comparison is a diff of two
 numbers rather than a memory of a terminal.
+
+## Retraction: the batched-prefill speedup
+
+An earlier revision of this document claimed ``OP_PREFILL`` was 20x faster at 128
+tokens and 27x at 512, with logits cosine 1.000000 against the per-token loop.
+**That measurement was invalid and the claim is withdrawn.**
+
+Both arms of the comparison read logits left behind by a per-token loop that had
+already run in the same session, so the batched call was credited with a result
+it never produced. Re-verified properly, in fresh sessions with the loop as the
+reference:
+
+```
+fresh session, batched prefill of 32 tokens     -> token 0, logits all zero
+session that already ran the loop, then prefill -> logits unchanged from the loop
+```
+
+``OP_PREFILL`` is accepted by the runtime — ``calls`` increments, ``stats[13]``
+stays 0, the timing counters are written — and produces no usable residual on
+this build. ``Session.prefill`` therefore stays on the per-token loop, which is
+the path the frozen reference outputs were produced with and which matches them
+32/32. ``prefill_batched()`` remains as an explicit opt-in for a build where the
+op is known good.
+
+The likely cause is on the runtime side (the prefill work area or its FFN
+row-group derivation), not in the wrapper: the command sent is the same one the
+reference harness sends, byte for byte.
+
+## Capability negotiation, not blind wrapping
+
+The skel's dynamic symbols are the source of truth for which ops a build carries:
+
+```
+probe: {'prefill': True, 'decode_steps': False, 'kv8': True}
+caps : {'prefill': True, 'batched_prefill': True, 'prefill_max_m': 512,
+        'decode_steps': False, 'kv8': True, 'hmx_threads': 1}
+```
+
+| Gap | Outcome |
+|---|---|
+| layouts above 2 GiB | implemented: `SplitArena` + `split_points` + `execute_split`, selected from `total > MAX_ARENA_BYTES` |
+| windowed layouts | transport implemented (`WindowArena` + `execute_window`); the session refuses a windowed pack with a precise reason, because the per-window tables belong to the packer |
+| `mskl_decode_steps` | absent from the deployed image; `decode_steps()` raises a clear error instead of faking it |
+| `OP_KV8` | a 4-byte stub in this image; `kv8()` exists, gated on capability |
+| batched prefill | op runs, output unusable; default path unchanged |

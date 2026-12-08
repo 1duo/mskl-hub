@@ -239,6 +239,18 @@ class MappedBuffer:
             rpc.rpcmem_free(self.ptr)
             raise TransportError(f"fastrpc_mmap({nbytes}): {describe(rc)}")
 
+    @classmethod
+    def from_existing(cls, rpc, domain_id: int, ptr, fd, nbytes: int) -> "MappedBuffer":
+        """Map a buffer that already holds data, keeping the caller's allocation."""
+        self = cls.__new__(cls)
+        self.rpc, self.nbytes, self.domain_id = rpc, nbytes, domain_id
+        self.ptr, self.fd = ptr, fd
+        self.owns_memory = False
+        rc = rpc.fastrpc_mmap(domain_id, fd, ptr, 0, nbytes, 0)
+        if rc:
+            raise OSError(f"fastrpc_mmap({nbytes}): {describe(rc)}")
+        return self
+
     def write(self, off: int, data) -> None:
         if off < 0 or off + len(data) > self.nbytes:
             raise ValueError("write outside arena")
@@ -257,8 +269,204 @@ class MappedBuffer:
             self.ptr = None
 
 
+def split_points(manifest_tensors, weights_bytes: int, total: int, limit: int = SEGMENT_MAX) -> tuple[int, int]:
+    """Two tensor boundaries so ``[0,s0)``, ``[s0,s1)`` and ``[s1,total)`` each fit one invoke buffer.
+
+    No tensor may straddle a segment. The call arena ``[s1,total)`` is kept smallest,
+    because it is the one that also carries KV/state/RoPE/table.
+    """
+    starts = sorted({t["offset"] for t in manifest_tensors if t["offset"] > 0} | {weights_bytes})
+
+    def fits(n: int) -> bool:
+        return _grain(n) <= limit
+
+    s0 = max((x for x in starts if fits(x)), default=None)
+    if s0 is None:
+        raise ValueError("no tensor boundary fits the first segment")
+    s1 = max((x for x in starts if x > s0 and fits(x - s0)), default=None)
+    if s1 is None or not fits(total - s1):
+        raise ValueError(f"a {total}-byte layout does not fit three {limit}-byte invoke buffers")
+    return s0, s1
+
+
+class SplitArena:
+    """A layout arena whose weights live in three pieces: two weight-only mappings
+    and the head of the call arena, which also carries KV/state/RoPE/table.
+
+    Layout offsets stay as generated: ``[0,s0)`` is segment 0, ``[s0,s1)`` is
+    segment 1, and ``[s1,total)`` is the call arena rebased to 0. ``write``/``read``
+    take layout offsets, so the upload path is unchanged.
+    """
+
+    def __init__(self, rpc, domain_id: int, weights_bytes: int, total: int, s0: int, s1: int):
+        if not 0 < s0 < s1 <= weights_bytes < total or s0 % 128 or s1 % 128:
+            raise ValueError(f"bad split ({s0}, {s1}) for weights {weights_bytes} / total {total}")
+        self.weights_bytes, self.nbytes, self.s0, self.s1 = weights_bytes, total, s0, s1
+        self.parts = []
+        self.sizes = (s0, s1 - s0, total - s1)
+        try:
+            for size in self.sizes:
+                if _grain(size) > SEGMENT_MAX:
+                    raise ValueError(f"segment of {size} bytes exceeds the {SEGMENT_MAX}-byte invoke limit")
+                self.parts.append(MappedBuffer(rpc, _grain(size), domain_id))
+        except Exception:
+            self.close()
+            raise
+        self.bases = (0, s0, s1)
+
+    def _spans(self, off: int, n: int):
+        if off < 0 or off + n > self.nbytes:
+            raise ValueError("access outside arena")
+        for base, size, part in zip(self.bases, self.sizes, self.parts, strict=True):
+            lo, hi = max(off, base), min(off + n, base + size)
+            if lo < hi:
+                yield part, lo - base, lo - off, hi - lo
+
+    def write(self, off: int, data) -> None:
+        data = bytes(data)
+        for part, poff, doff, size in self._spans(off, len(data)):
+            part.write(poff, data if size == len(data) else data[doff:doff + size])
+
+    def read(self, off: int, n: int) -> bytes:
+        out = bytearray(n)
+        for part, poff, doff, size in self._spans(off, n):
+            out[doff:doff + size] = part.read(poff, size)
+        return bytes(out)
+
+    def close(self):
+        for part in self.parts:
+            part.close()
+        self.parts = []
+
+
+def _copy_slices(dst, src, size: int, threads: int) -> None:
+    """Copy ``size`` bytes dst <- src over ``threads`` slices (memmove releases the GIL)."""
+    if threads <= 1 or size < (64 << 20):
+        ctypes.memmove(dst, src, size)
+        return
+    bounds = [size * i // threads for i in range(threads + 1)]
+    ts = [
+        threading.Thread(
+            target=ctypes.memmove,
+            args=(dst + bounds[i], src + bounds[i], bounds[i + 1] - bounds[i]),
+        )
+        for i in range(threads)
+    ]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+
+
+class WindowArena:
+    """The state arena plus the model's weight windows.
+
+    A model whose packed weights exceed the CDSP's address space is packed into
+    contiguous windows. The weights stay resident in host memory, one rpcmem
+    buffer per window, and the device sees two mappings for the whole session: the
+    state arena and one *window slot* sized to the largest window. Before each
+    invoke the window's bytes are copied into the slot.
+
+    Why a copy and not a remap: the DSP can hold about 3.5 GiB of mappings, so only
+    one window fits next to the state anyway, and repeatedly mapping and releasing
+    ~1.9 GiB windows wedges the driver (``0x200``: after a few cycles every mapping
+    and even an invoke is refused, in roughly 1 of 4 sessions). One mapping created
+    at open plus a ~26 GiB/s copy makes decode deterministic.
+
+    ``write``/``read`` take state-arena offsets; ``write_window`` fills a window
+    from the packed blob.
+    """
+
+    def __init__(self, rpc, domain_id: int, state_bytes: int, windows, resident: int = 0):
+        self.rpc, self.domain_id = rpc, domain_id
+        self.windows = [(int(w[0]), int(w[1]), int(w[2]), int(w[3])) for w in windows]
+        self.state = MappedBuffer(rpc, _grain(state_bytes), domain_id)
+        self.nbytes = self.state.nbytes
+        self.bufs = []
+        self.resident_bufs: dict[int, MappedBuffer] = {}
+        self.resident = max(0, int(resident))
+        # The copy is memory-bandwidth bound: one thread reaches ~25 GiB/s and two
+        # ~30 GiB/s; four is neutral against two, so two is the default.
+        self.copy_threads = max(1, int(os.environ.get("MSKL_WINDOW_COPY_THREADS", "2")))
+        self.copy_s = 0.0
+        self.largest = 0
+        try:
+            for index, (_off, nbytes, _lo, _n) in enumerate(self.windows):
+                if _grain(nbytes) >= 2 << 30:
+                    raise ValueError(f"window {index} of {nbytes} bytes is too large for one invoke argument")
+                ptr = rpc.rpcmem_alloc2(RPCMEM_HEAP_SYSTEM, RPCMEM_DEFAULT_FLAGS, _grain(nbytes))
+                if not ptr:
+                    raise MemoryError(f"rpcmem_alloc2({nbytes}) failed for window {index}")
+                self.bufs.append((ptr, rpc.rpcmem_to_fd(ptr), _grain(nbytes)))
+                self.largest = max(self.largest, _grain(nbytes))
+            # The slot first: every non-resident window needs it, so a refused
+            # resident map must not cost the session.
+            self.slot = MappedBuffer(rpc, self.largest, domain_id)
+            for index in range(min(self.resident, len(self.bufs))):
+                ptr, fd, size = self.bufs[index]
+                try:
+                    self.resident_bufs[index] = MappedBuffer.from_existing(rpc, domain_id, ptr, fd, size)
+                except OSError:
+                    break
+        except Exception:
+            self.close()
+            raise
+
+    def write(self, off: int, data) -> None:
+        self.state.write(off, data)
+
+    def read(self, off: int, n: int) -> bytes:
+        return self.state.read(off, n)
+
+    def write_window(self, index: int, data) -> None:
+        """Copy one window's bytes from the packed blob into its host buffer."""
+        ptr, _fd, size = self.bufs[index]
+        if len(data) > size:
+            raise ValueError(f"window {index}: {len(data)} bytes do not fit {size}")
+        ctypes.memmove(ptr, bytes(data), len(data))
+
+    def acquire(self, index: int) -> tuple[int, int]:
+        """Return (pointer, size) to invoke window ``index`` from."""
+        res = self.resident_bufs.get(index)
+        if res is not None:
+            return res.ptr, self.bufs[index][2]
+        ptr, _fd, size = self.bufs[index]
+        ctypes.memmove(self.slot.ptr, ptr, size)
+        return self.slot.ptr, size
+
+    def release(self, index: int) -> None:
+        """Symmetric with :meth:`acquire`; a slot copy needs no teardown."""
+        return None
+
+    def close(self):
+        for ptr, _fd, _size in self.bufs:
+            self.rpc.rpcmem_free(ptr)
+        self.bufs = []
+        for buf in self.resident_bufs.values():
+            buf.close()
+        self.resident_bufs = {}
+        if getattr(self, "slot", None) is not None:
+            self.slot.close()
+            self.slot = None
+        if getattr(self, "state", None) is not None:
+            self.state.close()
+            self.state = None
+
+
 class SkelDevice:
     """An open skel handle plus one mapped arena.
+
+    Three arena shapes, chosen by the layout, exactly as the FastRPC IDL defines
+    them:
+
+    ``MappedBuffer``
+        one call arena; weights, KV, state, RoPE and the table all inside it.
+    ``SplitArena``
+        a layout larger than one 2 GiB invoke argument: the weights are two extra
+        mappings and the call arena starts at ``s1`` (``execute_split``).
+    ``WindowArena``
+        a layout larger than the CDSP address space: only the state is mapped, and
+        one weight window at a time is invoked (``execute_window``).
 
     ``bufs`` are ``(offset, size)`` views into the arena. The command header is
     sent from an ordinary (unregistered) buffer so FastRPC copies it into the
@@ -276,9 +484,18 @@ class SkelDevice:
         domain_id: int | None = None,
         session_id: int | None = None,
         preflight: bool = True,
+        weights_bytes: int | None = None,
+        split: tuple[int, int] | None = None,
+        windows=None,
+        resident: int = 0,
     ):
-        if arena_bytes <= 0 or arena_bytes > MAX_ARENA_BYTES:
-            raise ValueError(f"arena_bytes {arena_bytes} is outside the 32-bit FastRPC limit")
+        self.split = split
+        self.windows = windows
+        if split is None and windows is None and (arena_bytes <= 0 or arena_bytes > MAX_ARENA_BYTES):
+            raise ValueError(
+                f"arena of {arena_bytes} bytes is outside the 32-bit FastRPC limit;"
+                " build a split or a windowed device instead (see session.py)"
+            )
         self.skel_dir = str(Path(skel_dir).resolve())
         self.iface = iface
         self.domain = domain or os.environ.get("MSKL_DOMAIN", "cdsp")
@@ -336,7 +553,14 @@ class SkelDevice:
                 hint += f"; unsigned-module control returned {describe(self.session_control_rc)}"
             raise TransportError(f"skel open failed: {describe(rc)}{hint}")
         try:
-            self.arena = MappedBuffer(self.rpc, arena_bytes, self.domain_id)
+            if windows is not None:
+                self.arena = WindowArena(self.rpc, self.domain_id, arena_bytes, windows, resident)
+            elif split is None:
+                self.arena = MappedBuffer(self.rpc, arena_bytes, self.domain_id)
+            else:
+                self.arena = SplitArena(
+                    self.rpc, self.domain_id, weights_bytes, arena_bytes, split[0], split[1]
+                )
         except Exception:
             self.rpc.remote_handle64_close(self.handle)
             self.handle = c_uint64(0)
@@ -360,6 +584,8 @@ class SkelDevice:
         for off, size in bufs:
             words += [off, size]
         words += [s & 0xFFFFFFFF for s in scalars_]
+        if self.split is not None:
+            return self._execute_split(opcode, bufs, words)
         cmd = (c_uint32 * len(words))(*[w & 0xFFFFFFFF for w in words])
         lengths = (c_uint32 * 3)(self.arena.nbytes, self.arena.nbytes, len(words))
         args = (RemoteBuf * 4)(
@@ -371,6 +597,74 @@ class SkelDevice:
         rc = self.rpc.remote_handle64_invoke(self.handle, scalars(M_EXECUTE, 3, 1), args)
         if rc:
             raise TransportError(f"execute op {opcode}: {describe(rc)}")
+
+    def _execute_split(self, opcode: int, bufs, words) -> None:
+        """Decode with the weights in three pieces.
+
+        Views are layout offsets; the weights view is a placeholder (the DSP forms
+        it from the segments) and every other view is rebased by ``s1``.
+        """
+        a = self.arena
+        if opcode not in (1, 4, 5) or not bufs or bufs[0][0] != 0:
+            raise ValueError("split mode runs OP_DECODE / OP_PREFILL / OP_KV8 with the weights as view 0")
+        rebased = [(0, 0)]
+        for off, size in bufs[1:]:
+            if size and off < a.weights_bytes:
+                raise ValueError(f"view ({off}, {size}) points into the split weights")
+            rebased.append((off - a.s1 if size else 0, size))
+        words = words[:4] + [x for v in rebased for x in v] + words[4 + 2 * len(bufs):]
+        cmd = (c_uint32 * len(words))(*[w & 0xFFFFFFFF for w in words])
+        w0, w1, tail = a.parts
+        prim = (c_uint32 * 8)(w0.nbytes, w1.nbytes, tail.nbytes, tail.nbytes, len(words),
+                              a.s0, a.s1, a.weights_bytes)
+        args = (RemoteBuf * 6)(
+            RemoteBuf(ctypes.addressof(prim), sizeof(prim)),
+            RemoteBuf(w0.ptr, w0.nbytes),
+            RemoteBuf(w1.ptr, w1.nbytes),
+            RemoteBuf(tail.ptr, tail.nbytes),
+            RemoteBuf(ctypes.addressof(cmd), sizeof(cmd)),
+            RemoteBuf(tail.ptr, tail.nbytes),
+        )
+        rc = self.rpc.remote_handle64_invoke(self.handle, scalars(M_EXECUTE_SPLIT, 5, 1), args)
+        if rc:
+            raise TransportError(f"execute_split op {opcode}: {describe(rc)}")
+
+    def execute_window(self, index: int, opcode: int, bufs, scalars_=()) -> None:
+        """Run one op out of weight window ``index``.
+
+        Views are state-arena offsets; the weights are the window's own buffer,
+        copied into the slot for this call.
+        """
+        a = self.arena
+        if not isinstance(a, WindowArena):
+            raise ValueError("execute_window on a device without weight windows")
+        self.boost.touch()
+        bufs = list(bufs)
+        scalars_ = list(scalars_)
+        for off, size in bufs:
+            if off < 0 or size < 0 or off > a.nbytes or off + size > a.nbytes or off % 128:
+                raise ValueError(f"state view ({off}, {size}) is outside the {a.nbytes}-byte arena")
+        words = [1, opcode, len(bufs), len(scalars_)]
+        for off, size in bufs:
+            words += [off, size]
+        words += [s & 0xFFFFFFFF for s in scalars_]
+        cmd = (c_uint32 * len(words))(*[w & 0xFFFFFFFF for w in words])
+        ptr, size = a.acquire(index)
+        st = a.state
+        prim = (c_uint32 * 4)(size, st.nbytes, st.nbytes, len(words))
+        args = (RemoteBuf * 5)(
+            RemoteBuf(ctypes.addressof(prim), sizeof(prim)),
+            RemoteBuf(ptr, size),
+            RemoteBuf(st.ptr, st.nbytes),
+            RemoteBuf(ctypes.addressof(cmd), sizeof(cmd)),
+            RemoteBuf(st.ptr, st.nbytes),
+        )
+        try:
+            rc = self.rpc.remote_handle64_invoke(self.handle, scalars(M_EXECUTE_WINDOW, 4, 1), args)
+        finally:
+            a.release(index)
+        if rc:
+            raise TransportError(f"execute_window op {opcode}: {describe(rc)}")
 
     def stats(self) -> list[int]:
         """Runtime counters (32 words); word 13 is the last refusal code.
@@ -406,6 +700,46 @@ class SkelDevice:
     def __exit__(self, *exc):
         self.close()
         return False
+
+
+#: A symbol present in a skel's dynamic symbol table means the kernel behind the
+#: opcode was linked into that build. The ELF is on disk next to the package, so
+#: this is a fact about the artifact, not a guess about the ABI.
+#:
+#: The entry points carry the FastRPC interface name, not the library name: a skel
+#: built with ``-DHEXMO_IFACE=hexmo`` exports ``hexmo_prefill``, one built with
+#: ``-DHEXMO_IFACE=mskl`` exports ``mskl_prefill``. Probing the hard-coded ``mskl``
+#: name reported every capability as absent on the deployed image.
+CAPABILITY_SUFFIXES = {
+    "prefill": "_prefill",
+    "decode_steps": "_decode_steps",
+    "kv8": "_kv8_convert",
+}
+
+
+def probe_capabilities(skel_path: str | Path, iface: str | None = None) -> dict[str, bool]:
+    """Which entry points this skel actually carries.
+
+    The MSKL ABI declares ``mskl_decode_steps``, ``mskl_prefill`` and the KV8
+    conversion, but not every build links them: the deployed v73 image has
+    ``hexmo_prefill``, a 4-byte ``hexmo_kv8_convert`` stub, and no
+    ``decode_steps`` at all. A wrapper that promises an op the image lacks turns a
+    clear "unsupported" into ``AEE_EBADPARM``, so the ops are advertised from the
+    binary.
+
+    A stubbed function is still a symbol, so this cannot detect a stub; it detects
+    absence. ``stats[30]`` (``prefill_max_m``) is the stronger signal for prefill
+    and is checked once a device is open.
+    """
+    try:
+        blob = Path(skel_path).read_bytes()
+    except OSError:
+        return {name: False for name in CAPABILITY_SUFFIXES}
+    prefixes = [iface] if iface else ["mskl", "hexmo"]
+    out = {}
+    for name, suffix in CAPABILITY_SUFFIXES.items():
+        out[name] = any(f"{p}{suffix}".encode() in blob for p in prefixes if p)
+    return out
 
 
 def check_deployment(skel_dir: str | Path, iface: str = "mskl", adsp_dir: str | None = None) -> None:
