@@ -91,6 +91,16 @@ metadata.json, CARD.md, libmskl_skel.so, mskl_gen/}`, with a sha256 digest over
 every shipped file. `publish` refuses an unpinned toolchain, a missing signed
 catalog, or a digest that does not match.
 
+The source lives on the same enterprise host as the rest of the family, with a
+public mirror:
+
+```sh
+git remote -v
+# qualcomm  https://github.qualcomm.com/yuduow/mskl-hub.git   (primary)
+# origin    https://github.com/1duo/mskl-hub.git              (public mirror)
+git push qualcomm main && git push origin main
+```
+
 ## Status
 
 Prototype, validated on a Snapdragon X Elite (X1E78100, Hexagon v73) with
@@ -111,10 +121,11 @@ See [docs/VALIDATION.md](docs/VALIDATION.md) for the evidence and
   it; this machine has the Hexagon SDK but not the Modular Bazel toolchain, so
   the shipped variant was staged from an image built on that host. The C half of
   the build *was* validated locally ([docs/VALIDATION.md](docs/VALIDATION.md) §5).
-* **The repository lives under `1duo`, not `yuduow`.** The objective named the
-  `yuduow` namespace; that GitHub account is not the one available here, so the
-  repo is `github.com/1duo/mskl-hub`. Nothing in the code depends on the
-  namespace: `get_mskl(repo_id=...)` and `publish.py --repo ...` take it as a
-  parameter.
+* **The primary repository is `github.qualcomm.com/yuduow/mskl-hub`.** That is the
+  namespace the objective names, and it is where `mskl`, `hexmo`, `maxmo` and
+  `qnnmo` already live. A public mirror is kept at
+  `github.com/1duo/mskl-hub`; both carry the same commits. Nothing in the code
+  depends on the namespace — `get_mskl(repo_id=...)` and
+  `publish.py --repo ...` take it as a parameter.
 * **Uploading to the HF Hub is untested** because this environment has no HF
   token. `tools/publish.py --dry-run` validates everything up to the HTTP call.

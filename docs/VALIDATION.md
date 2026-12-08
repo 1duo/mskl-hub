@@ -119,13 +119,14 @@ Linux build host (docs/REBUILD.md).
   `get_kernel("yuduow/mskl-hub", version=1)` over the network returns the same
   bytes that were tested — which is a statement about the transfer, not about
   the artifact.
-* **The `yuduow` namespace.** The repository is published at
-  `github.com/1duo/mskl-hub`: `yuduow` is a separate GitHub *user* account, and
-  the three credentials available here (`1duo`, `yuduow_QCOM`, `qti-yuduo`) do
-  not control it — `gh api repos/yuduow/mskl-hub` returns 404 and
-  `gh api user/memberships/orgs/yuduow` returns 404. Nothing in the code depends
-  on the namespace: `get_mskl(repo_id=...)` and `publish.py --repo ...` take it
-  as a parameter, and the variant's own identity is `metadata.name`.
+* **The `yuduow` namespace — resolved.** The repository is published at
+  `github.qualcomm.com/yuduow/mskl-hub` (private), alongside `yuduow/mskl`,
+  `hexmo`, `maxmo` and `qnnmo`. The earlier blocker was a wrong assumption: the
+  `yuduow` that owns MSKL is the GitHub Enterprise account, not the
+  `github.com/yuduow` user. A public mirror is kept at
+  `github.com/1duo/mskl-hub`, carrying the same commits. Nothing in the code
+  depends on the namespace: `get_mskl(repo_id=...)` and `publish.py --repo ...`
+  take it as a parameter, and the variant's own identity is `metadata.name`.
 * **An HF-format `libmskl_skel.so`.** The staged image is the deployed
   `hexmo`-interface build, shipped under its signed name; `mskl_hub` derives the
   interface from the filename. `builds/build.py --iface mskl` produces the

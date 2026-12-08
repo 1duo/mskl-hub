@@ -3,8 +3,8 @@ name = "mskl-hub"
 version = 1
 edition = 6
 license = "Apache-2.0"
-upstream = "https://github.com/yuduow/mskl-hub"
-source = "https://github.com/yuduow/mskl-hub"
+upstream = "https://github.qualcomm.com/yuduow/mskl-hub"
+source = "https://github.qualcomm.com/yuduow/mskl-hub"
 # `cpu` is not a claim that MSKL runs on the host CPU. It is the only value of
 # `backend.type` the `kernels` metadata parser accepts for a package that links
 # no accelerator runtime into the Python process. The accelerator is a Hexagon
